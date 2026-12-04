@@ -197,28 +197,8 @@ Tracker -> 5GHz router -> PC -> SteamVR
 
 ## 许可说明
 
-本项目不是 MIT / Apache / GPL 等标准开源许可证项目，而是源码可见的非商业项目。
-
-允许：
-
-- 个人从本 GitHub 仓库下载源码
-- 个人非商业使用
-- 个人学习、研究和本地修改
-- 个人在自己的设备上编译和运行
-
-该项目禁止任何商业或以牟利为目的的行为，包括但不限制：
-
-- 商业使用
-- 销售、出租、收费部署或收费维护
-- 将本项目集成进商业产品、商业服务或付费整合包
-
-下列行为请先取得作者授权：
-
-- 重新分发、转载、搬运、镜像发布
-- 二次打包发布
-- 基于本项目发布修改版或衍生版本
-
-如果你希望转载、分发、集成，请先联系作者取得授权。
+本项目是源码可见的非商业项目，不是 MIT / Apache / GPL 等标准开源许可证项目。
+许可条款、原作者与项目移交说明见 [LICENSE](LICENSE)。
 
 ## 仓库地址
 
@@ -455,31 +435,9 @@ purpose.
 
 ## License Notice
 
-This project is not licensed under standard open-source licenses such as MIT,
-Apache, or GPL. It is a source-visible non-commercial project.
-
-Allowed:
-
-- Personal download from this GitHub repository
-- Personal non-commercial use
-- Personal study, research, and local modification
-- Personal compilation and execution on your own devices
-
-Commercial or profit-oriented use is prohibited, including but not limited to:
-
-- Commercial use
-- Selling, renting, paid deployment, or paid maintenance
-- Integrating this project into commercial products, commercial services, or
-  paid bundles
-
-The following actions require author permission first:
-
-- Redistribution, reposting, mirroring, or republishing
-- Secondary packaged releases
-- Publishing modified or derivative versions based on this project
-
-If you want to repost, distribute, or integrate this project, contact the author
-first for permission.
+This project is a source-visible non-commercial project, not licensed under
+standard open-source licenses such as MIT, Apache, or GPL. See [LICENSE](LICENSE)
+for the license terms, the original author, and the project handover.
 
 ## Repository
 
