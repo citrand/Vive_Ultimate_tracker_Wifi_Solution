@@ -40,17 +40,7 @@ The English version follows the Chinese version below.
 
 不要在不了解流程的情况下直接刷写或启动。首次使用前请确认设备系统版本、地图扫描状态、PC 局域网 IP、WiFi 信息、SteamVR driver 状态和恢复方案。
 
-UTK 169 刷机包请从 GitHub Release 附件下载。文件名：
-
-```text
-APQ8053_ROM_FB.zip
-```
-
-本地整理目录中的刷机包位置为：
-
-```text
-firmware_package\APQ8053_ROM_FB.zip
-```
+无需刷机即可使用：168、169 系统（ROM）版本已测试可用，178 版本也有可用报告。设备出厂时的版本可能因购买时间而不同；如需确认，USB 连接后运行 `app\tracker_info.cmd`，查看 `ROM` 一行。刷机是设备无法正常工作时的应对手段之一，见 [docs/使用说明.md](docs/使用说明.md) 中的“刷机包使用说明”。
 
 
 当前项目已经完成一条可用链路：
@@ -174,7 +164,7 @@ Tracker -> 5GHz router -> PC -> SteamVR
 
 ## 已知限制
 
-- 这是非官方实现，不保证适配所有固件版本（目前可用固件版本为）。
+- 这是非官方实现，不保证适配所有固件版本（168、169 已测试可用，178 有可用报告）。
 - WiFi-only 模式下，设备长时间未被使用时可能会进入待机或休眠。
 - 路由器质量、5GHz 信道、无线干扰会影响稳定性。
 - 当前主要面向 Windows + SteamVR。
@@ -242,17 +232,13 @@ Do not flash or start anything before understanding the flow. Before first use,
 confirm the device system version, map scan state, PC LAN IP, WiFi information,
 SteamVR driver state, and recovery plan.
 
-UTK 169 firmware package should be downloaded from GitHub Release attachments:
-
-```text
-APQ8053_ROM_FB.zip
-```
-
-Local organized firmware package path:
-
-```text
-firmware_package\APQ8053_ROM_FB.zip
-```
+No firmware flashing is needed (`Flash WiFi` only writes WiFi settings over
+ADB): system (ROM) versions 168 and 169 are tested, and 178 is reported to
+work.
+The version a tracker ships with may depend on when it was bought; to see it,
+connect the tracker over USB, run `app\tracker_info.cmd` and look at the `ROM`
+line. Flashing the firmware is one way to deal with a tracker that does not
+work: see "Firmware Package Usage" in the [Usage Guide](Usage%20Guide.md).
 
 ## Current Chain
 
@@ -401,7 +387,7 @@ on some devices it can trigger a short `status=3` lost-tracking period of about
 ## Known Limitations
 
 - This is an unofficial implementation and is not guaranteed to support every
-  firmware version.
+  firmware version (168 and 169 tested, 178 reported to work).
 - In WiFi-only mode, the device may enter standby or sleep if unused for a long
   time.
 - Router quality, 5GHz channel, and wireless interference affect stability.

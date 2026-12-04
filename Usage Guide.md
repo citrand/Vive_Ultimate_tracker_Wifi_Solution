@@ -5,10 +5,12 @@ Tracker is abbreviated as UTK.
 
 ## Initial Preparation
 
-1. UTK is recommended to use system version 169. This project was developed and
-   tested on that version. Other versions may have unknown issues; versions 168
-   and 169 have been tested as usable, while version 178 has not been tested
-   yet.
+1. Flashing the firmware is not needed (`Flash WiFi` only writes WiFi settings
+   over ADB). System (ROM) versions 168 and 169 are tested, and 178 is reported
+   to work. The version a tracker ships with may depend on when it was bought;
+   to see it, set up ADB (step 3), connect the tracker over USB, run
+   `app\tracker_info.cmd` and look at the `ROM` line (for example
+   `1.0.999.168`).
 2. Before using this WiFi-only solution, you must first use the official
    receiver solution and VIVE Hub to complete map scanning for each UTK.
 
@@ -344,25 +346,12 @@ numbers, personal paths, and public network information.
 
 ## Firmware Package Usage
 
-If you need to flash or restore UTK system version 169, download the firmware
-package from this project's GitHub Release attachments and prepare the required
-PC drivers yourself.
-
-Release attachment name:
-
-```text
-APQ8053_ROM_FB.zip
-```
-
-Local organized firmware package path:
-
-```text
-firmware_package\APQ8053_ROM_FB.zip
-```
-
-This directory is ignored by `.gitignore` by default and will not be committed
-to the source repository. When publishing, upload `APQ8053_ROM_FB.zip` as a
-GitHub Release attachment.
+Firmware flashing is not needed for normal use. Flashing the firmware package
+(system version 169) is one way to deal with a tracker that does not work, for
+example when `Dongle Mode` does not bring it back. Download `APQ8053_ROM_FB.zip`
+from the
+[original repository's release](https://github.com/zihaodream/Vive_Ultimate_tracker_Wifi_Solution/releases/tag/firmware_package)
+and prepare the required PC drivers yourself.
 
 Your PC needs:
 
@@ -378,8 +367,7 @@ mode.
 
 Basic flashing flow:
 
-1. Download `APQ8053_ROM_FB.zip` from this project's GitHub Release
-   attachments, or use the local `firmware_package\APQ8053_ROM_FB.zip`.
+1. Download `APQ8053_ROM_FB.zip` from the original repository's release.
 2. Extract the firmware package to a directory with an English-only path.
 3. Connect the UTK to the PC.
 4. Check whether the device drivers are working, and confirm that ADB /

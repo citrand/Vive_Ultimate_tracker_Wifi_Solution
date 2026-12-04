@@ -7,6 +7,14 @@ under "Unreleased".
 
 ## [Unreleased]
 
+### Changed
+
+- Flashing the tracker firmware is not needed: system versions 168 and 169
+  are tested and 178 is reported to work, and the version a tracker ships with
+  may depend on when it was bought. The README and usage guides say how to
+  check yours, and describe flashing the firmware package (from the original
+  repository's release) as one way to deal with a tracker that does not work.
+
 ## [1.0.0] - 2026-12-04
 
 The first release since the handover.
