@@ -1,0 +1,12 @@
+<!-- The dashboard tab icon. 256 x 256 px. -->
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="UtkOverlay.Ui.ThumbnailView"
+             FontFamily="{StaticResource UiFont}">
+  <Border Background="{StaticResource CardBrush}" CornerRadius="32" Margin="8"
+          BorderBrush="{StaticResource ControlStrokeBrush}" BorderThickness="4">
+    <TextBlock Text="UTK" FontFamily="{StaticResource DisplayFont}" FontSize="84" FontWeight="SemiBold"
+               Foreground="{StaticResource AccentBrush}"
+               HorizontalAlignment="Center" VerticalAlignment="Center" />
+  </Border>
+</UserControl>

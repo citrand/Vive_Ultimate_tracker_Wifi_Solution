@@ -1,0 +1,219 @@
+<!--
+  Restyles Avalonia's Fluent controls with the tokens in Tokens.axaml, following WinUI 3's
+  own control looks (standard and accent buttons, cards, list selection), sized up for VR.
+-->
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Text: WinUI's type ramp. Title (page title) semibold; Body and Caption regular, as Settings
+       sets a card's header and description. -->
+  <Style Selector="TextBlock.title">
+    <Setter Property="FontFamily" Value="{StaticResource DisplayFont}" />
+    <Setter Property="FontSize" Value="{StaticResource FontTitle}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.body">
+    <Setter Property="FontSize" Value="{StaticResource FontBody}" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.caption">
+    <Setter Property="FontSize" Value="{StaticResource FontCaption}" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.dim"><Setter Property="Foreground" Value="{StaticResource TextDimBrush}" /></Style>
+  <Style Selector="TextBlock.good"><Setter Property="Foreground" Value="{StaticResource GoodBrush}" /></Style>
+  <Style Selector="TextBlock.warn"><Setter Property="Foreground" Value="{StaticResource WarnBrush}" /></Style>
+  <Style Selector="TextBlock.bad"><Setter Property="Foreground" Value="{StaticResource BadBrush}" /></Style>
+
+  <!-- Status dot: colour plus the state word beside it -->
+  <Style Selector="Ellipse.status">
+    <Setter Property="Width" Value="12" />
+    <Setter Property="Height" Value="12" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Fill" Value="{StaticResource BadBrush}" />
+  </Style>
+  <Style Selector="Ellipse.status.good"><Setter Property="Fill" Value="{StaticResource GoodBrush}" /></Style>
+  <Style Selector="Ellipse.status.warn"><Setter Property="Fill" Value="{StaticResource WarnBrush}" /></Style>
+
+  <!-- Window and small surfaces -->
+  <Style Selector="Border.panel">
+    <Setter Property="Background" Value="{StaticResource SurfaceTranslucentBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource ControlStrokeBrush}" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="CornerRadius" Value="{StaticResource RadiusPanel}" />
+    <Setter Property="Padding" Value="{StaticResource PanelPadding}" />
+  </Style>
+  <!-- WinUI shows a press by colour only; Avalonia's Fluent theme also shrinks the button. -->
+  <Style Selector="Button:pressed">
+    <Setter Property="RenderTransform" Value="none" />
+  </Style>
+
+  <!-- Buttons: WinUI's standard button (control fill and a stroke), at VR size. -->
+  <Style Selector="Button.action">
+    <Setter Property="Height" Value="{StaticResource ButtonHeight}" />
+    <Setter Property="MinWidth" Value="120" />
+    <Setter Property="Padding" Value="{StaticResource ButtonPadding}" />
+    <Setter Property="CornerRadius" Value="{StaticResource RadiusButton}" />
+    <Setter Property="FontSize" Value="{StaticResource FontBody}" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="BorderBrush" Value="{StaticResource ControlStrokeBrush}" />
+    <Setter Property="Background" Value="{StaticResource ControlBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+    <!-- Act on the trigger pull, not its release: a slow release made every button feel late. -->
+    <Setter Property="ClickMode" Value="Press" />
+  </Style>
+  <Style Selector="Button.action:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource ControlHoverBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource ControlStrokeBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+  </Style>
+  <Style Selector="Button.action:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource ControlPressedBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource ControlStrokeBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+  </Style>
+  <Style Selector="Button.action:disabled /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource ControlBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource CardBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextDimBrush}" />
+  </Style>
+
+  <!-- Accent button: the one thing to do next (start the server). -->
+  <Style Selector="Button.action.accent">
+    <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+  <!-- Avalonia's Fluent theme has its own "accent" class (light-theme blue, white text) set on the
+       template part; set the WinUI dark-theme colours on that same part so ours win. -->
+  <Style Selector="Button.action.accent /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+  <Style Selector="Button.action.accent:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource AccentHoverBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource AccentHoverBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+  <Style Selector="Button.action.accent:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource AccentHoverBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource AccentHoverBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+
+  <!-- Busy: the server is starting or stopping. Disabled, but plainly saying so. -->
+  <Style Selector="Button.action.busy:disabled /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource WarnSurfaceBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource WarnSurfaceBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource WarnBrush}" />
+  </Style>
+
+  <!-- Destructive: a standard button until tapped once; then a red Confirm. -->
+  <Style Selector="Button.action.danger.armed">
+    <Setter Property="Background" Value="{StaticResource BadBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource BadBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+  <Style Selector="Button.action.danger.armed:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource BadBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource BadBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+  <Style Selector="Button.action.danger.armed:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource BadBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource BadBrush}" />
+    <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+  </Style>
+
+  <!-- A Settings card; an expander card keeps its open content below thin lines -->
+  <Style Selector="Border.card">
+    <Setter Property="Background" Value="{StaticResource CardBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource CardStrokeBrush}" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="StackPanel.page-header">
+    <Setter Property="Margin" Value="12,4,12,16" />
+    <Setter Property="Spacing" Value="2" />
+  </Style>
+  <Style Selector="TextBlock.message"><Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" /></Style>
+  <Style Selector="Border.row">
+    <Setter Property="Height" Value="{StaticResource RowHeight}" />
+    <Setter Property="Padding" Value="{StaticResource RowPadding}" />
+    <Setter Property="BorderBrush" Value="{StaticResource CardStrokeBrush}" />
+    <Setter Property="BorderThickness" Value="0,2,0,0" />
+  </Style>
+  <!-- No line above the first row of a card -->
+  <Style Selector="Border.row.first"><Setter Property="BorderThickness" Value="0" /></Style>
+  <!-- Content rows of an open expander: indented past the header's icon -->
+  <Style Selector="Border.row.sub">
+    <Setter Property="Padding" Value="{StaticResource SubRowPadding}" />
+  </Style>
+
+  <!-- Expander header: the whole bar is the button, as in Settings -->
+  <Style Selector="Button.expander-header">
+    <Setter Property="Height" Value="{StaticResource RowHeight}" />
+    <Setter Property="Padding" Value="{StaticResource RowPadding}" />
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <!-- Round like the card inside its 2 px stroke, so the hover fill keeps the card's corners -->
+    <Setter Property="CornerRadius" Value="{StaticResource RadiusCardInner}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="ClickMode" Value="Press" />
+  </Style>
+  <!-- Open: the content rows continue below, so only the top corners are round -->
+  <Style Selector="Button.expander-header.open">
+    <Setter Property="CornerRadius" Value="{StaticResource RadiusCardInnerTop}" />
+  </Style>
+  <Style Selector="Button.expander-header:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource CardHoverBrush}" />
+  </Style>
+  <Style Selector="Button.expander-header:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource ControlPressedBrush}" />
+  </Style>
+
+  <Style Selector="Image.device">
+    <Setter Property="Width" Value="40" />
+    <Setter Property="Height" Value="40" />
+    <Setter Property="Margin" Value="{StaticResource IconGap}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="StackPanel.row-text">
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Margin" Value="0,0,16,0" />
+  </Style>
+  <Style Selector="StackPanel.row-text TextBlock.caption">
+    <Setter Property="FontSize" Value="{StaticResource FontCaption}" />
+  </Style>
+
+  <!-- Segoe Fluent Icons, centred in a fixed column so every row's text starts at one line -->
+  <Style Selector="TextBlock.icon">
+    <Setter Property="FontFamily" Value="{StaticResource IconFont}" />
+    <Setter Property="FontSize" Value="32" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Width" Value="{StaticResource IconColumn}" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="Margin" Value="{StaticResource IconGap}" />
+  </Style>
+  <Style Selector="TextBlock.icon.battery">
+    <Setter Property="FontSize" Value="28" />
+    <Setter Property="Width" Value="NaN" />
+    <Setter Property="Margin" Value="0" />
+  </Style>
+  <Style Selector="TextBlock.icon.dim"><Setter Property="Foreground" Value="{StaticResource TextDimBrush}" /></Style>
+  <Style Selector="TextBlock.icon.warn"><Setter Property="Foreground" Value="{StaticResource WarnBrush}" /></Style>
+  <Style Selector="TextBlock.icon.bad"><Setter Property="Foreground" Value="{StaticResource BadBrush}" /></Style>
+</Styles>

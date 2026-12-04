@@ -1,0 +1,129 @@
+<!--
+  The SteamVR dashboard tab, pointable with the laser. 1024 x 860 px.
+
+  Laid out like a Windows Settings page: a page title, then a stack of cards. The server card
+  holds Start/Stop and Power off all. Each tracker is an expander card (as in Settings > Power): the
+  header shows its state, and a tap opens it on the rarely used actions. One open at a time.
+-->
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="using:UtkOverlay.Ui"
+             x:Class="UtkOverlay.Ui.DashboardView"
+             x:DataType="ui:StatusViewModel"
+             FontFamily="{StaticResource UiFont}">
+  <Border Classes="panel">
+    <DockPanel>
+      <!-- Page title, and the summary or the last action's result -->
+      <StackPanel DockPanel.Dock="Top" Classes="page-header">
+        <TextBlock Classes="title" Text="UTK WiFi Trackers" />
+        <TextBlock Classes="caption" Text="{Binding HeaderText}" TextTrimming="CharacterEllipsis"
+                   Classes.message="{Binding HasMessage}" />
+      </StackPanel>
+
+      <!-- Server -->
+      <Border DockPanel.Dock="Top" Classes="card" Margin="{StaticResource SectionGap}">
+        <Border Classes="row first">
+          <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+            <TextBlock Classes="icon" Text="&#xE770;" />
+            <StackPanel Grid.Column="1" Classes="row-text">
+              <TextBlock Classes="body" Text="Server" />
+              <StackPanel Orientation="Horizontal" Spacing="10">
+                <Ellipse Classes="status" Classes.good="{Binding IsServerUp}" Classes.warn="{Binding ServerBusy}" />
+                <TextBlock Classes="caption" Text="{Binding ServerText}" />
+              </StackPanel>
+            </StackPanel>
+            <!-- Turns every tracker off; two taps, as Stop -->
+            <Button Grid.Column="2" Classes="action danger" Classes.armed="{Binding PowerOffAllArmed}"
+                    Content="{Binding PowerOffAllText}" Command="{Binding PowerOffAllCommand}"
+                    Width="236" Margin="0,0,12,0" />
+            <Button Grid.Column="3" Classes="action" Classes.accent="{Binding !IsServerUp}"
+                    Classes.busy="{Binding ServerBusy}" Width="172"
+                    Classes.danger="{Binding StopArmed}" Classes.armed="{Binding StopArmed}"
+                    Content="{Binding ServerButtonText}" Command="{Binding ServerToggleCommand}" />
+          </Grid>
+        </Border>
+      </Border>
+
+      <!-- Trackers: 8 closed cards fit; more, or an open one, scroll with the thumbstick. -->
+      <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="{StaticResource CardGap}">
+          <Border Classes="card" IsVisible="{Binding IsEmpty}">
+            <Border Classes="row first">
+              <TextBlock Classes="caption" Text="{Binding EmptyText}" VerticalAlignment="Center" Margin="4,0,0,0" />
+            </Border>
+          </Border>
+
+          <ItemsControl ItemsSource="{Binding Trackers}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Spacing="{StaticResource CardGap}" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="ui:TrackerItem">
+                <Border Classes="card">
+                  <StackPanel>
+                    <!-- Header: the whole bar opens and closes the card -->
+                    <Button Classes="expander-header" Classes.open="{Binding IsExpanded}" Command="{Binding ToggleCommand}">
+                      <Grid ColumnDefinitions="Auto,*,Auto">
+                        <!-- The tracker icon as SteamVR's dashboard draws it for this state -->
+                        <Image Classes="device" Source="{Binding Icon}" IsVisible="{Binding HasIcon}"
+                               RenderOptions.BitmapInterpolationMode="HighQuality" />
+                        <TextBlock Classes="icon" Text="&#xE701;" IsVisible="{Binding !HasIcon}"
+                                   Classes.dim="{Binding IsDisconnected}" />
+                        <!-- The role is what you think in while in VR; state and serial are the detail. -->
+                        <StackPanel Grid.Column="1" Classes="row-text">
+                          <TextBlock Classes="body" Text="{Binding RoleText}" Classes.dim="{Binding !HasRole}"
+                                     TextTrimming="CharacterEllipsis" />
+                          <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Ellipse Classes="status" Classes.good="{Binding IsTracking}" Classes.warn="{Binding IsLost}" />
+                            <!-- A fixed width for the state word, so every serial starts on one line -->
+                            <TextBlock Classes="caption" Text="{Binding StateText}" Width="{StaticResource StateColumn}"
+                                       Classes.warn="{Binding IsLost}" Classes.bad="{Binding IsDisconnected}" />
+                            <TextBlock Classes="caption dim" Text="{Binding Serial}" />
+                          </StackPanel>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" Margin="0,0,4,0"
+                                    VerticalAlignment="Center" IsVisible="{Binding HasBattery}">
+                          <TextBlock Classes="caption" Text="{Binding BatteryText}" VerticalAlignment="Center"
+                                     Foreground="{StaticResource TextPrimaryBrush}" />
+                          <TextBlock Classes="icon battery" Text="{Binding BatteryGlyph}"
+                                     Classes.warn="{Binding BatteryWarn}" Classes.bad="{Binding BatteryBad}" />
+                        </StackPanel>
+                      </Grid>
+                    </Button>
+
+                    <!-- Content: the actions -->
+                    <StackPanel IsVisible="{Binding IsExpanded}">
+                      <Border Classes="row sub">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <StackPanel Classes="row-text">
+                            <TextBlock Classes="body" Text="Identify" />
+                            <TextBlock Classes="caption" Text="Blinks the tracker's LED" />
+                          </StackPanel>
+                          <Button Grid.Column="1" Classes="action" Content="Identify" Width="152"
+                                  Command="{Binding IdentifyCommand}" />
+                        </Grid>
+                      </Border>
+                      <Border Classes="row sub">
+                        <Grid ColumnDefinitions="*,Auto">
+                          <StackPanel Classes="row-text">
+                            <TextBlock Classes="body" Text="Power off" />
+                            <TextBlock Classes="caption" Text="Turns the tracker off. Tap twice." />
+                          </StackPanel>
+                          <Button Grid.Column="1" Classes="action danger" Classes.armed="{Binding PowerOffArmed}"
+                                  Content="{Binding PowerOffText}" Command="{Binding PowerOffCommand}" Width="152" />
+                        </Grid>
+                      </Border>
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+        </StackPanel>
+      </ScrollViewer>
+    </DockPanel>
+  </Border>
+</UserControl>

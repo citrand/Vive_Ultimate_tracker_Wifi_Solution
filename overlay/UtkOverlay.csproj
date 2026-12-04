@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>UtkOverlay</RootNamespace>
+    <AssemblyName>UtkOverlay</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!-- openvr_api.cs is Valve's generated binding; its warnings are not ours to fix. -->
+    <NoWarn>$(NoWarn);CS0649;CS0169;CS8600;CS8601;CS8602;CS8603;CS8604;CS8605;CS8618;CS8625</NoWarn>
+  </PropertyGroup>
+
+  <!-- Release build: one exe that runs on the installed .NET 10 runtime (framework-dependent).
+       For a build that needs no runtime installed, publish with -p:SelfContained=true. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <!-- Skia's native DLLs go inside the exe too; openvr_api.dll stays beside it (see below). -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+  </PropertyGroup>
+
+  <!-- The OpenVR SDK is shared with the SteamVR driver: use the repository's copy. -->
+  <ItemGroup>
+    <Compile Include="..\external\openvr\headers\openvr_api.cs" Link="OpenVR\openvr_api.cs" />
+    <None Include="..\external\openvr\bin\win64\openvr_api.dll" Link="openvr_api.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Headless" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Skia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+  </ItemGroup>
+
+  <!-- Debug symbols (Skia's alone are 100 MB) are not for users. -->
+  <Target Name="DropPublishedSymbols" AfterTargets="Publish">
+    <Delete Files="$([System.IO.Directory]::GetFiles('$(PublishDir)', '*.pdb'))" />
+  </Target>
+
+</Project>

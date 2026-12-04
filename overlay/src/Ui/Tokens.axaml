@@ -1,0 +1,102 @@
+<!--
+  Design tokens for every panel. Change the look here, not in the views.
+
+  The look is Fluent / WinUI 3 (dark theme), like the other tools people run in SteamVR.
+  Colours carry WinUI's token names. WinUI layers translucent white over a #202020 base;
+  here each layer is flattened to the opaque colour it gives over that base, because the
+  panel floats in the world and nothing behind it may show through.
+
+  Sizes are in panel pixels. The panel is 1024 px across 1.5 m, so 1 px is about 1.5 mm in
+  the world: text is WinUI's scaled about 1.7x, corners 2x. VR rules on top of WinUI's:
+  - cards opaque: the world behind must not show through their text; the window behind them
+    may, faintly, as Mica lets the desktop through
+  - WinUI's type ramp as it is (Title semibold, Body and Caption regular), scaled up
+  - buttons at least 52 px tall (about 8 cm in the world): a laser pointer shakes
+  - status by colour and by word, never colour alone
+-->
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!-- Colour: WinUI 3 dark theme -->
+  <Color x:Key="SolidBackgroundFillColorBase">#202020</Color>
+  <Color x:Key="CardBackgroundFillColorDefault">#2B2B2B</Color>
+  <Color x:Key="CardStrokeColorDefault">#1C1C1C</Color>
+  <Color x:Key="ControlFillColorDefault">#2D2D2D</Color>
+  <Color x:Key="ControlFillColorSecondary">#323232</Color>
+  <Color x:Key="ControlFillColorTertiary">#272727</Color>
+  <Color x:Key="ControlStrokeColorDefault">#383838</Color>
+  <Color x:Key="SubtleFillColorSecondary">#363636</Color>
+  <Color x:Key="SubtleFillColorSelected">#3A3A3A</Color>
+  <Color x:Key="TextFillColorPrimary">#FFFFFF</Color>
+  <Color x:Key="TextFillColorSecondary">#CFCFCF</Color>
+  <Color x:Key="TextFillColorTertiary">#969696</Color>
+  <Color x:Key="TextFillColorDisabled">#717171</Color>
+  <!-- Windows' default accent (#0078D4) as WinUI shows it on dark: Light 2. -->
+  <Color x:Key="AccentFillColorDefault">#60CDFF</Color>
+  <Color x:Key="AccentFillColorSecondary">#5AB9E6</Color>
+  <Color x:Key="TextOnAccentFillColorPrimary">#000000</Color>
+  <Color x:Key="SystemFillColorSuccess">#6CCB5F</Color>
+  <Color x:Key="SystemFillColorCaution">#FCE100</Color>
+  <Color x:Key="SystemFillColorCritical">#FF99A4</Color>
+  <Color x:Key="SystemFillColorCautionBackground">#433519</Color>
+  <Color x:Key="SystemFillColorCriticalBackground">#442726</Color>
+
+  <!-- Brushes, by role. Views use these names. -->
+  <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SolidBackgroundFillColorBase}" />
+  <SolidColorBrush x:Key="SurfaceTranslucentBrush" Color="{StaticResource SolidBackgroundFillColorBase}" Opacity="0.85" />
+  <SolidColorBrush x:Key="CardBrush" Color="{StaticResource CardBackgroundFillColorDefault}" />
+  <SolidColorBrush x:Key="CardStrokeBrush" Color="{StaticResource CardStrokeColorDefault}" />
+  <SolidColorBrush x:Key="CardHoverBrush" Color="{StaticResource SubtleFillColorSecondary}" />
+  <SolidColorBrush x:Key="CardSelectedBrush" Color="{StaticResource SubtleFillColorSelected}" />
+  <SolidColorBrush x:Key="ControlBrush" Color="{StaticResource ControlFillColorDefault}" />
+  <SolidColorBrush x:Key="ControlHoverBrush" Color="{StaticResource ControlFillColorSecondary}" />
+  <SolidColorBrush x:Key="ControlPressedBrush" Color="{StaticResource ControlFillColorTertiary}" />
+  <SolidColorBrush x:Key="ControlStrokeBrush" Color="{StaticResource ControlStrokeColorDefault}" />
+  <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource TextFillColorPrimary}" />
+  <SolidColorBrush x:Key="TextSecondaryBrush" Color="{StaticResource TextFillColorSecondary}" />
+  <SolidColorBrush x:Key="TextTertiaryBrush" Color="{StaticResource TextFillColorTertiary}" />
+  <SolidColorBrush x:Key="TextDimBrush" Color="{StaticResource TextFillColorDisabled}" />
+  <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentFillColorDefault}" />
+  <SolidColorBrush x:Key="AccentHoverBrush" Color="{StaticResource AccentFillColorSecondary}" />
+  <SolidColorBrush x:Key="TextOnAccentBrush" Color="{StaticResource TextOnAccentFillColorPrimary}" />
+  <SolidColorBrush x:Key="GoodBrush" Color="{StaticResource SystemFillColorSuccess}" />
+  <SolidColorBrush x:Key="WarnBrush" Color="{StaticResource SystemFillColorCaution}" />
+  <SolidColorBrush x:Key="BadBrush" Color="{StaticResource SystemFillColorCritical}" />
+  <SolidColorBrush x:Key="WarnSurfaceBrush" Color="{StaticResource SystemFillColorCautionBackground}" />
+  <SolidColorBrush x:Key="BadSurfaceBrush" Color="{StaticResource SystemFillColorCriticalBackground}" />
+
+  <!-- Fluent controls pick up the accent from here. -->
+  <Color x:Key="SystemAccentColor">#0078D4</Color>
+
+  <!-- Type: WinUI's ramp (Title, Body Strong, Caption), scaled for VR -->
+  <FontFamily x:Key="UiFont">Segoe UI Variable Text, Segoe UI</FontFamily>
+  <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+  <FontFamily x:Key="DisplayFont">Segoe UI Variable Display, Segoe UI</FontFamily>
+  <x:Double x:Key="FontTitle">48</x:Double>
+  <x:Double x:Key="FontBody">24</x:Double>
+  <x:Double x:Key="FontCaption">20</x:Double>
+
+  <!-- Space: an 8 px grid -->
+  <Thickness x:Key="PanelPadding">16</Thickness>
+  <Thickness x:Key="RowPadding">24,0</Thickness>
+  <Thickness x:Key="SectionGap">0,0,0,16</Thickness>
+  <x:Double x:Key="CardGap">0</x:Double>
+  <x:Double x:Key="RowHeight">72</x:Double>
+  <!-- List spacers: icons centred in a fixed column, so every row's text starts on one line;
+       an open card's content rows start on that line too. -->
+  <x:Double x:Key="IconColumn">40</x:Double>
+  <x:Double x:Key="StateColumn">128</x:Double>
+  <Thickness x:Key="IconGap">0,0,20,0</Thickness>
+  <Thickness x:Key="SubRowPadding">84,0,24,0</Thickness>
+  <x:Double x:Key="ButtonHeight">52</x:Double>
+  <Thickness x:Key="ButtonPadding">20,0</Thickness>
+
+  <!-- Shape: WinUI's OverlayCornerRadius 8 for the window, ControlCornerRadius 4 for everything
+       inside it (cards too, as in Windows Settings), scaled 2x -->
+  <CornerRadius x:Key="RadiusPanel">16</CornerRadius>
+  <CornerRadius x:Key="RadiusCard">8</CornerRadius>
+  <CornerRadius x:Key="RadiusCardInner">6</CornerRadius>
+  <CornerRadius x:Key="RadiusCardInnerTop">6,6,0,0</CornerRadius>
+  <CornerRadius x:Key="RadiusPill">8</CornerRadius>
+  <CornerRadius x:Key="RadiusButton">8</CornerRadius>
+</ResourceDictionary>

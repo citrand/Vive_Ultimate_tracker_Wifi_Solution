@@ -7,6 +7,14 @@ under "Unreleased".
 
 ## [Unreleased]
 
+### Added
+
+- A SteamVR dashboard overlay (beta), in `overlay\`: a "UTK Trackers" tab
+  that shows each tracker's role, state and battery, and can start or stop
+  the server, identify a tracker, and power off one tracker or all of them.
+  It needs the .NET 10 Runtime, and it is built from source for now; see
+  `overlay\README.md`. Its look and behaviour may still change.
+
 ### Changed
 
 - Flashing the tracker firmware is not needed: system versions 168 and 169
