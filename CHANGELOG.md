@@ -69,6 +69,9 @@ The first release since the handover.
 ### Fixed
 
 - Debug mode no longer fails to start the service.
+- SteamVR no longer keeps loading an older copy of the driver from another
+  folder: the service unregisters other copies when it starts. SteamVR loads
+  only the first driver of a name and skipped the new one.
 - Driver registration no longer fails when a Steam library is on a drive
   that is not connected
   ([zihaodream#2](https://github.com/zihaodream/Vive_Ultimate_tracker_Wifi_Solution/issues/2)).

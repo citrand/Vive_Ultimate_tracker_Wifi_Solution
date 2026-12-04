@@ -203,6 +203,10 @@ git). `BuildDriver` (run by `start.cmd` and `Start Service`) puts it there:
   C++ (or CMake) and the OpenVR SDK in `external\openvr`. Without them it uses
   the bundled driver and warns that the source changes are not in it.
 
+The service registers this folder with SteamVR when it starts. SteamVR loads
+only one driver of a name, so the service also unregisters any other copy of
+this driver, such as an older version extracted to another folder.
+
 For developers: after changing the driver sources (`steamvr_driver\src`,
 `resources`, `CMakeLists.txt`, the manifest), update the bundled driver and
 commit `steamvr_driver\prebuilt` with the change. The pre-commit hook stops a

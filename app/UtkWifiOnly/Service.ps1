@@ -227,6 +227,9 @@ function Show-UtkSteamVRDriver {
     $steamvr = if ($Info.steamvr_running) { "; SteamVR running" } else { "" }
     Write-UtkLog "SteamVR:     UDP $($Info.udp_port) ($($Info.port_reason)), $settings, $registration$steamvr"
     Write-UtkLog -Level Detail "SteamVR driver package: $($Info.package)"
+    foreach ($path in @($Info.unregistered)) {
+        if ($path) { Write-UtkLog "Unregistered another copy of the driver: $path" }
+    }
     foreach ($message in @($Info.warnings)) {
         if ($message) { Write-UtkLog -Level Warn $message }
     }

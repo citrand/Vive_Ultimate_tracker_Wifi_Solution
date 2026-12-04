@@ -19,6 +19,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DRIVER_NAME = "utk_wifi_tracker"  # the "name" in driver.vrdrivermanifest
 DRIVER_KEY = "driver_utk_wifi_tracker"
 DRIVER_DLL = Path("bin") / "win64" / "driver_utk_wifi_tracker.dll"
 DRIVER_MANIFEST = "driver.vrdrivermanifest"
@@ -37,6 +38,7 @@ class DriverSetup:
     settings_changed: bool = False
     registration: str = "skipped"  # already, added, failed, skipped
     steamvr_running: bool = False
+    unregistered: list[str] = field(default_factory=list)  # other copies of this driver removed
     warnings: list[str] = field(default_factory=list)
 
     def as_json(self) -> dict[str, object]:
@@ -48,6 +50,7 @@ class DriverSetup:
             "settings_changed": self.settings_changed,
             "registration": self.registration,
             "steamvr_running": self.steamvr_running,
+            "unregistered": list(self.unregistered),
             "warnings": list(self.warnings),
         }
 
@@ -187,11 +190,26 @@ def run_vrpathreg(exe: Path, *arguments: str) -> tuple[int, str]:
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
+def is_other_copy(item: str, package: Path) -> bool:
+    """True for a registered folder that holds this driver but is not package: a copy from an
+    older version or another download, which SteamVR would load next to this one."""
+    path = Path(item)
+    if same_path(path, package):
+        return False
+    if not path.exists():
+        # Left behind by a deleted folder of this project: SteamVR cannot load it anyway.
+        return path.name == DRIVER_NAME
+    manifest = read_json(path / DRIVER_MANIFEST)
+    return bool(manifest) and manifest.get("name") == DRIVER_NAME
+
+
 def register_driver(package: Path, legacy_packages: list[Path], setup: DriverSetup) -> None:
     paths_file = openvr_paths_file()
     openvr_paths = read_json(paths_file) if paths_file else None
     registered = [str(item) for item in ((openvr_paths or {}).get("external_drivers") or [])]
-    legacy = [path for path in legacy_packages if any(same_path(path, item) for item in registered)]
+    legacy = [Path(item) for item in registered if is_other_copy(item, package)]
+    legacy += [path for path in legacy_packages if any(same_path(path, item) for item in registered)
+               and not any(same_path(path, other) for other in legacy)]
     if any(same_path(package, item) for item in registered) and not legacy:
         setup.registration = "already"
         return
@@ -203,7 +221,9 @@ def register_driver(package: Path, legacy_packages: list[Path], setup: DriverSet
     for path in legacy:
         # An older copy registered from another folder would load next to this one.
         code, output = run_vrpathreg(exe, "removedriver", str(path))
-        if code != 0:
+        if code == 0:
+            setup.unregistered.append(str(path))
+        else:
             setup.warnings.append(f"Could not unregister the old driver {path}: {output or code}")
     if any(same_path(package, item) for item in registered):
         setup.registration = "already"
