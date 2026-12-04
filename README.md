@@ -76,8 +76,7 @@ VIVE Ultimate Tracker
 - PC 和 Tracker 在同一局域网
 - PC 使用固定局域网 IP
 - 已安装 ADB，用于首次写入 Tracker WiFi-only 配置
-- 可用的 CMake / Visual Studio C++ 环境，用于构建 OpenVR driver
-- Valve OpenVR SDK，默认路径为 `external\openvr`，也可以在构建时手动指定 `OPENVR_ROOT`
+- 可选：CMake / Visual Studio C++ 环境和 Valve OpenVR SDK（默认路径 `external\openvr`），用于自行构建 OpenVR driver；没有构建环境时使用仓库自带的 driver（`steamvr_driver\prebuilt`）
 
 ## 功能
 
@@ -96,9 +95,8 @@ VIVE Ultimate Tracker
 ```text
 app/
   GUI 和一键启动入口，封装常用操作：启动/停止服务、查看状态、刷入 WiFi-only 配置、恢复 dongle 模式等。
-
-scripts/
-  Tracker WiFi-only 配置与恢复脚本，主要用于测试配置写入和恢复接收器/原始模式。
+  实际功能在 app/UtkWifiOnly/ 模块中（服务、驱动、防火墙、ADB 写入 Tracker 配置与恢复），
+  GUI 和命令行只负责入口。
 
 server/
   PC 端 keepalive / pose forwarding 服务，负责监听 tracker TCP/UDP 数据、发送控制/保活命令、解析姿态包并转发给本机驱动。
@@ -113,8 +111,11 @@ external/
   第三方依赖源码/头文件，目前主要是 OpenVR SDK，用于编译 SteamVR 驱动。
 
 
-backups/
-  运行时日志、抓包记录、配置备份等输出文件；体积可能很大，不建议作为核心源码阅读。
+logs/
+  运行时日志（keepalive 的 ndjson、stdout/stderr）；体积可能很大，不建议作为核心源码阅读。
+
+configs/
+  本地设置与服务状态（keepalive_process.json）。
 
 ```
 
@@ -147,16 +148,11 @@ backups/
 
 Tracker 写入 WiFi-only 配置后，会连接到路由器，并向 PC 的指定端口发送姿态数据。
 
-PC 端服务会监听这些数据，解析后转发到本地 SteamVR driver 使用的 UDP 端口。多台 Tracker 会自动映射到连续端口，例如：
+PC 端服务会监听这些数据，解析后转发到本地 SteamVR driver 使用的 UDP 端口（默认 `127.0.0.1:5557`）。所有 Tracker 共用这一个端口，每个数据包都带有该 Tracker 的序列号（UTKS 封装）。
 
-```text
-127.0.0.1:5557
-127.0.0.1:5558
-127.0.0.1:5559
-...
-```
+SteamVR driver 在收到某个序列号的第一帧姿态时，用该序列号创建一个 SteamVR Tracker；同一个 Tracker 断开后再连接，会回到同一个设备。
 
-SteamVR driver 会把这些输入注册为虚拟 Tracker。
+启动服务时，如果 driver 源码比已安装的 driver 新（`driver_build_id.txt` 不一致），会自动重新编译。SteamVR 运行中无法替换 driver，此时会给出警告，请关闭 SteamVR 后重新启动服务。
 
 ## 当前推荐运行策略
 
@@ -282,9 +278,9 @@ Recommended environment:
 - PC and tracker on the same LAN
 - Fixed LAN IP for the PC
 - ADB installed for first-time tracker WiFi-only configuration
-- CMake / Visual Studio C++ environment for building the OpenVR driver
-- Valve OpenVR SDK, default path `external\openvr`, or manually specify
-  `OPENVR_ROOT` during build
+- Optional: a CMake / Visual Studio C++ environment and the Valve OpenVR SDK
+  (default path `external\openvr`) to build the OpenVR driver yourself; without
+  them the driver bundled in `steamvr_driver\prebuilt` is used
 
 ## Features
 
@@ -304,11 +300,10 @@ Recommended environment:
 app/
   GUI and one-click launch entry points. It wraps common operations such as
   starting/stopping the service, checking status, writing WiFi-only
-  configuration, and restoring dongle mode.
-
-scripts/
-  Tracker WiFi-only configuration and recovery scripts, mainly used to test
-  configuration writing and restore receiver/original mode.
+  configuration, and restoring dongle mode. The work itself is done by the
+  app/UtkWifiOnly/ module (service, driver, firewall, writing and restoring the
+  tracker's WiFi-only configuration over ADB); the GUI and the command line are
+  only entry points.
 
 server/
   PC-side keepalive / pose forwarding service. It listens for tracker TCP/UDP
@@ -327,10 +322,12 @@ external/
   OpenVR SDK used to build the SteamVR driver.
 
 
-backups/
-  Runtime logs, packet capture records, configuration backups, and other output
-  files. These files can become large and are not recommended as core source
-  reading material.
+logs/
+  Runtime logs (keepalive ndjson, stdout/stderr). These files can become large
+  and are not recommended as core source reading material.
+
+configs/
+  Local settings and service state (keepalive_process.json).
 ```
 
 ## Quick Start
@@ -367,18 +364,19 @@ Common flow:
 After WiFi-only configuration is written, the tracker connects to the router
 and sends pose data to the specified PC port.
 
-The PC service listens for that data, parses it, and forwards it to local UDP
-ports used by the SteamVR driver. Multiple trackers are mapped automatically to
-consecutive ports, for example:
+The PC service listens for that data, parses it, and forwards it to the local
+UDP port used by the SteamVR driver (default `127.0.0.1:5557`). All trackers
+share that one port; every packet carries the tracker's serial number (UTKS
+envelope).
 
-```text
-127.0.0.1:5557
-127.0.0.1:5558
-127.0.0.1:5559
-...
-```
+The SteamVR driver creates one SteamVR tracker per serial when that serial's
+first pose arrives. A tracker that disconnects and comes back returns to the
+same device.
 
-The SteamVR driver registers these inputs as virtual trackers.
+When the service starts and the driver sources are newer than the installed
+driver (`driver_build_id.txt` differs), the driver is rebuilt automatically.
+SteamVR keeps the driver loaded, so while SteamVR is running the update is
+skipped with a warning: close SteamVR and start the service again.
 
 ## Recommended Runtime Strategy
 

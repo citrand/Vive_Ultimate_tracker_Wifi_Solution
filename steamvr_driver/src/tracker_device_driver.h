@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -38,6 +39,8 @@ struct UtkWifiTrackerTuning
 	double estimated_pose_time_max_age_seconds = 0.050;
 	double pose_time_offset_min_seconds = -0.02;
 	double pose_time_offset_max_seconds = 0.05;
+	// No UDP pose for this long -> report the device as disconnected to SteamVR.
+	double disconnect_timeout_seconds = 5.0;
 };
 
 enum class UtkWifiTrackingState
@@ -51,8 +54,8 @@ enum class UtkWifiTrackingState
 class UtkWifiTrackerDevice : public vr::ITrackedDeviceServerDriver
 {
 public:
-	UtkWifiTrackerDevice(
-		UdpPoseReceiver *receiver, double stale_timeout_seconds, UtkWifiTrackerTuning tuning, std::string serial_number );
+	// The device is named after the tracker serial its channel carries.
+	UtkWifiTrackerDevice( std::shared_ptr<TrackerChannel> channel, double stale_timeout_seconds, UtkWifiTrackerTuning tuning );
 
 	vr::EVRInitError Activate( uint32_t object_id ) override;
 	void Deactivate() override;
@@ -62,9 +65,25 @@ public:
 	vr::DriverPose_t GetPose() override;
 
 	const std::string &SerialNumber() const;
+	// "/output/haptic": SteamVR sends identify requests (e.g. Space Calibrator) here.
+	vr::VRInputComponentHandle_t HapticComponent() const { return haptic_component_; }
+	// True while UDP poses keep arriving within disconnect_timeout_seconds.
+	bool IsLinkAlive() const;
+	vr::TrackedDeviceIndex_t DeviceIndex() const { return device_index_; }
+
+	// SteamVR "Turn off" calls EnterStandby, but SteamVR also calls it on its own (seen once,
+	// 0.1 s after a device was added). A power off is therefore only confirmed when the call
+	// is not right after activation and no VREvent_EnterStandbyMode for this device arrives
+	// around it; the provider reports those events and sends confirmed power offs.
+	void NoteStandbyModeEvent();
+	// True once, when a pending power off has waited out its confirmation delay.
+	bool TakeDuePowerOff();
 
 private:
+	bool LinkAliveFor( const UtkWifiPose &pose ) const;
+	void ResetTrackingState();
 	void PoseUpdateThread();
+	void UpdateBatteryProperties();
 	bool PoseIsFreshAndValid( const UtkWifiPose &pose ) const;
 	bool Status4LooksOpticalLost( const UtkWifiPose &pose ) const;
 	bool PoseIsFreshEnoughForHold( const UtkWifiPose &pose ) const;
@@ -73,13 +92,21 @@ private:
 	void RememberRawValidPose( const UtkWifiPose &pose );
 	void ApplyPoseConditioner( uint64_t received_count, const UtkWifiPose &pose, double position[3], double *qx, double *qy, double *qz, double *qw );
 
-	UdpPoseReceiver *receiver_ = nullptr;
+	std::shared_ptr<TrackerChannel> channel_;
 	double stale_timeout_seconds_ = 2.0;
 	UtkWifiTrackerTuning tuning_;
 	std::atomic<bool> active_{ false };
 	std::thread pose_thread_;
 	vr::TrackedDeviceIndex_t device_index_ = vr::k_unTrackedDeviceIndexInvalid;
+	// When Activate ran, to tell SteamVR's automatic standby from a user power off.
+	std::chrono::steady_clock::time_point activated_at_ = std::chrono::steady_clock::time_point::min();
+	// steady_clock nanoseconds; 0 = none. Written by EnterStandby, read by RunFrame.
+	std::atomic<int64_t> power_off_due_ns_{ 0 };
+	std::atomic<int64_t> last_standby_event_ns_{ 0 };
+	vr::VRInputComponentHandle_t haptic_component_ = vr::k_ulInvalidInputComponentHandle;
 	std::string serial_number_;
+	bool has_reported_link_state_ = false;
+	bool last_link_alive_ = false;
 	bool has_reported_pose_state_ = false;
 	bool last_pose_valid_ = false;
 	bool tracking_valid_ = false;
@@ -90,6 +117,8 @@ private:
 	uint32_t consecutive_invalid_count_ = 0;
 	uint64_t pose_offset_log_tick_ = 0;
 	uint64_t pose_telemetry_log_tick_ = 0;
+	int reported_battery_percent_ = -1;
+	bool reported_battery_charging_ = false;
 	std::chrono::steady_clock::time_point last_raw_valid_at_ = std::chrono::steady_clock::time_point::min();
 	bool has_last_raw_valid_pose_ = false;
 	UtkWifiPose last_raw_valid_pose_;

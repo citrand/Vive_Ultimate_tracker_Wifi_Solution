@@ -1,10 +1,12 @@
 #pragma once
 
+#include "control_requester.h"
 #include "openvr_driver.h"
 #include "tracker_device_driver.h"
 #include "udp_pose_receiver.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 class UtkWifiDeviceProvider : public vr::IServerTrackedDeviceProvider
@@ -19,6 +21,12 @@ public:
 	void LeaveStandby() override;
 
 private:
-	std::vector<std::unique_ptr<UdpPoseReceiver>> receivers_;
+	// One UDP port for all trackers; each tracker serial becomes one SteamVR device
+	// the first time it sends a pose. SteamVR cannot remove devices mid-session, so
+	// a tracker that goes away stays as a disconnected device and comes back to it.
+	std::unique_ptr<UdpPoseReceiver> receiver_;
 	std::vector<std::unique_ptr<UtkWifiTrackerDevice>> trackers_;
+	ControlRequester control_;
+	double stale_timeout_seconds_ = 2.0;
+	UtkWifiTrackerTuning tuning_;
 };

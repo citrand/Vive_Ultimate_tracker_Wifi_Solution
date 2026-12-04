@@ -147,17 +147,18 @@ void ApplyPositionCalibration( const double in[3], double out[3] )
 }
 
 UtkWifiTrackerDevice::UtkWifiTrackerDevice(
-	UdpPoseReceiver *receiver, double stale_timeout_seconds, UtkWifiTrackerTuning tuning, std::string serial_number )
-	: receiver_( receiver ),
+	std::shared_ptr<TrackerChannel> channel, double stale_timeout_seconds, UtkWifiTrackerTuning tuning )
+	: channel_( std::move( channel ) ),
 	  stale_timeout_seconds_( stale_timeout_seconds ),
 	  tuning_( tuning ),
-	  serial_number_( std::move( serial_number ) )
+	  serial_number_( channel_ ? channel_->Serial() : std::string() )
 {
 }
 
 vr::EVRInitError UtkWifiTrackerDevice::Activate( uint32_t object_id )
 {
 	device_index_ = object_id;
+	activated_at_ = std::chrono::steady_clock::now();
 	active_ = true;
 
 	vr::PropertyContainerHandle_t container = vr::VRProperties()->TrackedDeviceToPropertyContainer( device_index_ );
@@ -176,9 +177,10 @@ vr::EVRInitError UtkWifiTrackerDevice::Activate( uint32_t object_id )
 	vr::VRProperties()->SetBoolProperty( container, vr::Prop_DeviceCanPowerOff_Bool, true );
 	vr::VRProperties()->SetBoolProperty( container, vr::Prop_Identifiable_Bool, true );
 	vr::VRProperties()->SetBoolProperty( container, vr::Prop_DeviceIsWireless_Bool, true );
+	vr::VRDriverInput()->CreateHapticComponent( container, "/output/haptic", &haptic_component_ );
 
 	pose_thread_ = std::thread( &UtkWifiTrackerDevice::PoseUpdateThread, this );
-	DriverLog( "utk_wifi_tracker: activated %s as device %u", serial_number_.c_str(), object_id );
+	DriverLog( "activated %s as device %u", serial_number_.c_str(), object_id );
 	return vr::VRInitError_None;
 }
 
@@ -189,9 +191,64 @@ void UtkWifiTrackerDevice::Deactivate()
 	device_index_ = vr::k_unTrackedDeviceIndexInvalid;
 }
 
+namespace
+{
+// Guard 1: SteamVR's own standby call came 0.1 s after activation; a person cannot reach
+// "Turn off" that fast.
+constexpr double kIgnoreStandbyAfterActivateSeconds = 3.0;
+// Guard 2: wait this long for a VREvent_EnterStandbyMode for the device (SteamVR's own
+// standby) before treating the call as "Turn off". An event this recent also cancels it.
+constexpr auto kPowerOffConfirmDelay = std::chrono::milliseconds( 300 );
+constexpr auto kStandbyEventWindow = std::chrono::seconds( 1 );
+
+int64_t SteadyNowNs()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+} // namespace
+
 void UtkWifiTrackerDevice::EnterStandby()
 {
-	DriverLog( "utk_wifi_tracker: standby" );
+	const double since_activate = activated_at_ == std::chrono::steady_clock::time_point::min()
+		? -1.0
+		: std::chrono::duration<double>( std::chrono::steady_clock::now() - activated_at_ ).count();
+	// Diagnostics (debug_log only): what may tell SteamVR's own standby from "Turn off".
+	DebugDriverLog( "diag: EnterStandby %s device=%u since_activate=%.3fs link=%s tracking=%s",
+		serial_number_.c_str(), device_index_, since_activate, IsLinkAlive() ? "connected" : "disconnected",
+		TrackingStateName() );
+
+	if ( since_activate >= 0.0 && since_activate < kIgnoreStandbyAfterActivateSeconds )
+	{
+		DriverLog( "%s standby %.1fs after activation: SteamVR's own standby, not powering off",
+			serial_number_.c_str(), since_activate );
+		return;
+	}
+	const int64_t now_ns = SteadyNowNs();
+	const int64_t event_ns = last_standby_event_ns_.load();
+	if ( event_ns != 0 && now_ns - event_ns < std::chrono::nanoseconds( kStandbyEventWindow ).count() )
+	{
+		DriverLog( "%s standby with a standby event: SteamVR's own standby, not powering off", serial_number_.c_str() );
+		return;
+	}
+	power_off_due_ns_.store( now_ns + std::chrono::nanoseconds( kPowerOffConfirmDelay ).count() );
+	DriverLog( "%s standby: power off unless SteamVR reports its own standby within %lld ms", serial_number_.c_str(),
+		static_cast<long long>( kPowerOffConfirmDelay.count() ) );
+}
+
+void UtkWifiTrackerDevice::NoteStandbyModeEvent()
+{
+	last_standby_event_ns_.store( SteadyNowNs() );
+	if ( power_off_due_ns_.exchange( 0 ) != 0 )
+		DriverLog( "%s power off cancelled: SteamVR reported its own standby", serial_number_.c_str() );
+}
+
+bool UtkWifiTrackerDevice::TakeDuePowerOff()
+{
+	int64_t due = power_off_due_ns_.load();
+	if ( due == 0 || SteadyNowNs() < due )
+		return false;
+	// Only one caller wins, even if EnterStandby re-arms it at the same moment.
+	return power_off_due_ns_.compare_exchange_strong( due, 0 );
 }
 
 void *UtkWifiTrackerDevice::GetComponent( const char *component_name_and_version )
@@ -212,9 +269,25 @@ vr::DriverPose_t UtkWifiTrackerDevice::GetPose()
 	vr::DriverPose_t pose = {};
 	pose.qWorldFromDriverRotation.w = 1.0;
 	pose.qDriverFromHeadRotation.w = 1.0;
-	pose.deviceIsConnected = true;
 
-	const UtkWifiPose latest = receiver_ ? receiver_->Latest() : UtkWifiPose{};
+	const UtkWifiPose latest = channel_ ? channel_->Latest() : UtkWifiPose{};
+	const bool link_alive = LinkAliveFor( latest );
+	pose.deviceIsConnected = link_alive;
+	if ( !has_reported_link_state_ || link_alive != last_link_alive_ )
+	{
+		DriverLog( "%s link=%s", serial_number_.c_str(), link_alive ? "connected" : "disconnected" );
+		has_reported_link_state_ = true;
+		last_link_alive_ = link_alive;
+		if ( !link_alive )
+			ResetTrackingState();
+	}
+	if ( !link_alive )
+	{
+		pose.poseIsValid = false;
+		pose.result = vr::TrackingResult_Uninitialized;
+		return pose;
+	}
+
 	const bool raw_pose_valid = PoseIsFreshAndValid( latest );
 	const bool recovery_accepts_pose =
 		!tuning_.require_status2_for_recovery || tracking_valid_ || latest.pose_status == 2;
@@ -227,7 +300,7 @@ vr::DriverPose_t UtkWifiTrackerDevice::GetPose()
 	if ( !has_reported_pose_state_ || pose_valid != last_pose_valid_ || tracking_state_ != last_logged_tracking_state_ )
 	{
 		DriverLog(
-			"utk_wifi_tracker: tracking_state=%s pose=%s raw=%s accepted_raw=%s hold_pose=%d seq=%u status=%d status4_lost=%d valid_count=%u invalid_count=%u xyz=(%.3f, %.3f, %.3f)",
+			"tracking_state=%s pose=%s raw=%s accepted_raw=%s hold_pose=%d seq=%u status=%d status4_lost=%d valid_count=%u invalid_count=%u xyz=(%.3f, %.3f, %.3f)",
 			TrackingStateName(),
 			pose_valid ? "valid" : "invalid",
 			raw_pose_valid ? "valid" : "invalid",
@@ -294,7 +367,7 @@ vr::DriverPose_t UtkWifiTrackerDevice::GetPose()
 		render_pose.z
 			+ ( velocity_magnitude <= tuning_.max_prediction_velocity_mps ? render_pose.vz * linear_prediction_seconds : 0.0 ),
 	};
-	const uint64_t render_count = using_hold_pose ? filter_received_count_ : ( receiver_ ? receiver_->ReceivedCount() : 0 );
+	const uint64_t render_count = using_hold_pose ? filter_received_count_ : ( channel_ ? channel_->ReceivedCount() : 0 );
 	ApplyPoseConditioner( render_count, render_pose, lifted_position, &qx, &qy, &qz, &qw );
 	ApplyPositionCalibration( lifted_position, pose.vecPosition );
 	pose.qRotation.x = qx;
@@ -317,8 +390,8 @@ vr::DriverPose_t UtkWifiTrackerDevice::GetPose()
 		pose.poseTimeOffset = pose_time_offset;
 		if ( ++pose_offset_log_tick_ % 300 == 0 )
 		{
-			DriverLog(
-				"utk_wifi_tracker: poseTimeOffset=%.4f source=%s seq=%u device_time=%u ticks=%llu",
+			DebugDriverLog(
+				"poseTimeOffset=%.4f source=%s seq=%u device_time=%u ticks=%llu",
 				pose.poseTimeOffset,
 				using_estimated_pose_time ? "estimated" : "received",
 				static_cast<unsigned>( render_pose.seq ),
@@ -328,8 +401,8 @@ vr::DriverPose_t UtkWifiTrackerDevice::GetPose()
 	}
 	if ( ++pose_telemetry_log_tick_ % 300 == 0 )
 	{
-		DriverLog(
-			"utk_wifi_tracker: telemetry tracking_state=%s hold_pose=%d seq=%u pose_age_ms=%.2f pred_pos_ms=%.2f pred_rot_ms=%.2f velocity=%.3f angular_velocity=%.3f smoothing=%d",
+		DebugDriverLog(
+			"telemetry tracking_state=%s hold_pose=%d seq=%u pose_age_ms=%.2f pred_pos_ms=%.2f pred_rot_ms=%.2f velocity=%.3f angular_velocity=%.3f smoothing=%d",
 			TrackingStateName(),
 			using_hold_pose ? 1 : 0,
 			static_cast<unsigned>( render_pose.seq ),
@@ -350,13 +423,41 @@ const std::string &UtkWifiTrackerDevice::SerialNumber() const
 	return serial_number_;
 }
 
+bool UtkWifiTrackerDevice::IsLinkAlive() const
+{
+	return channel_ && LinkAliveFor( channel_->Latest() );
+}
+
+bool UtkWifiTrackerDevice::LinkAliveFor( const UtkWifiPose &pose ) const
+{
+	if ( pose.received_at == std::chrono::steady_clock::time_point::min() )
+		return false;
+	const double age_seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - pose.received_at ).count();
+	return age_seconds <= tuning_.disconnect_timeout_seconds;
+}
+
+void UtkWifiTrackerDevice::ResetTrackingState()
+{
+	// Start a reconnected tracker from scratch instead of from its pre-disconnect pose.
+	tracking_valid_ = false;
+	has_had_valid_tracking_ = false;
+	tracking_state_ = UtkWifiTrackingState::Invalid;
+	consecutive_valid_count_ = 0;
+	consecutive_invalid_count_ = 0;
+	has_last_raw_valid_pose_ = false;
+	last_raw_valid_at_ = std::chrono::steady_clock::time_point::min();
+	filter_initialized_ = false;
+	has_status4_previous_position_ = false;
+	last_status4_lost_ = false;
+}
+
 void UtkWifiTrackerDevice::PoseUpdateThread()
 {
 	uint64_t inactive_tick = 0;
 	uint64_t last_submitted_count = 0;
 	while ( active_ )
 	{
-		const uint64_t received_count = receiver_ ? receiver_->ReceivedCount() : 0;
+		const uint64_t received_count = channel_ ? channel_->ReceivedCount() : 0;
 		const bool has_ever_received_pose = received_count > 0;
 		const bool has_new_pose = received_count != last_submitted_count;
 		const bool submit_inactive_heartbeat = !has_ever_received_pose && ( inactive_tick++ % 20 == 0 );
@@ -367,8 +468,26 @@ void UtkWifiTrackerDevice::PoseUpdateThread()
 			vr::VRServerDriverHost()->TrackedDevicePoseUpdated( device_index_, GetPose(), sizeof( vr::DriverPose_t ) );
 			last_submitted_count = received_count;
 		}
+		UpdateBatteryProperties();
 		std::this_thread::sleep_for( has_ever_received_pose ? std::chrono::milliseconds( 1 ) : std::chrono::milliseconds( 50 ) );
 	}
+}
+
+void UtkWifiTrackerDevice::UpdateBatteryProperties()
+{
+	if ( !channel_ || device_index_ == vr::k_unTrackedDeviceIndexInvalid )
+		return;
+	const int percent = channel_->BatteryPercent();
+	const bool charging = channel_->BatteryCharging();
+	if ( percent < 0 || ( percent == reported_battery_percent_ && charging == reported_battery_charging_ ) )
+		return;
+
+	vr::PropertyContainerHandle_t container = vr::VRProperties()->TrackedDeviceToPropertyContainer( device_index_ );
+	vr::VRProperties()->SetFloatProperty( container, vr::Prop_DeviceBatteryPercentage_Float, static_cast<float>( percent ) / 100.0f );
+	vr::VRProperties()->SetBoolProperty( container, vr::Prop_DeviceIsCharging_Bool, charging );
+	DriverLog( "%s battery=%d%% charging=%d", serial_number_.c_str(), percent, charging ? 1 : 0 );
+	reported_battery_percent_ = percent;
+	reported_battery_charging_ = charging;
 }
 
 bool UtkWifiTrackerDevice::PoseIsFreshAndValid( const UtkWifiPose &pose ) const

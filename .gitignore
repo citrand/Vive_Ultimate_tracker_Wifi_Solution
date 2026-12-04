@@ -1,0 +1,9 @@
+# Runtime output: logs, local settings / service state, and older output folder
+/logs/
+/configs/
+/backups/
+__pycache__/
+
+# SteamVR driver build output (the bundled driver is steamvr_driver/prebuilt/)
+/steamvr_driver/build/
+/steamvr_driver/build_verify/

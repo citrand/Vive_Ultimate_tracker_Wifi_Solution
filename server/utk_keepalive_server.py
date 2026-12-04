@@ -6,15 +6,25 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import hmac
+import ipaddress
 import math
+import os
+import re
+import secrets
 import signal
 import socket
 import struct
+import sys
 import time
+import urllib.parse
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
+
+from run_logs import redirect_console, start_run
+from steamvr_driver_setup import setup_driver
 
 
 def parse_ports(value: str) -> list[int]:
@@ -29,10 +39,12 @@ def parse_ports(value: str) -> list[int]:
     return ports
 
 
-def parse_host_port(value: str) -> tuple[str, int] | None:
+def parse_host_port(value: str) -> tuple[str, int] | str | None:
     value = value.strip()
     if not value:
         return None
+    if value.lower() == "auto":
+        return "auto"
     if ":" not in value:
         raise argparse.ArgumentTypeError("expected HOST:PORT")
     host, port_text = value.rsplit(":", 1)
@@ -41,199 +53,338 @@ def parse_host_port(value: str) -> tuple[str, int] | None:
     return host, int(port_text, 10)
 
 
-def parse_peer_forward_map(value: str) -> dict[str, tuple[str, int]]:
-    result: dict[str, tuple[str, int]] = {}
-    for item in value.split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if "=" not in item:
-            raise argparse.ArgumentTypeError("expected PEER_IP=HOST:PORT entries")
-        peer_ip, target_text = item.split("=", 1)
-        target = parse_host_port(target_text)
-        if not peer_ip.strip() or target is None:
-            raise argparse.ArgumentTypeError("expected PEER_IP=HOST:PORT entries")
-        result[peer_ip.strip()] = target
-    return result
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_DIR = REPO_ROOT / "configs"
+DRIVER_DIR = REPO_ROOT / "steamvr_driver"
+DEFAULT_ACK_PAYLOADS = "ANI0,ATW,ACF50,ATS{unix},WcCN,FW2,pAS_TS0,pAS_LT0,ATM21"
+# Options that only make sense on the command line, never in a config file.
+# Every setting with its default, kept in git as a reference for config files.
+# The pre-commit hook in .githooks checks that it matches build_parser().
+DEFAULTS_FILE = Path(__file__).resolve().parent / "server.defaults.json"
+COMMAND_LINE_ONLY = {"config", "print_config", "print_defaults", "write_defaults", "background"}
+SECRET_OPTIONS = {"http_api_key"}
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-Bind", "--bind", default="0.0.0.0", help="address to bind")
-    parser.add_argument(
-        "-Ports",
-        "--ports",
-        type=parse_ports,
-        default=parse_ports("9005,3680,8053,15680"),
-        help="comma-separated TCP listen ports",
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Settings come from the defaults, then --config, then the command line (last wins).",
     )
-    parser.add_argument(
-        "--udp-pose-port",
-        type=int,
-        default=0,
-        help="optional UDP pose listen port; 0 disables",
+    flag = argparse.BooleanOptionalAction
+
+    group = parser.add_argument_group("configuration")
+    group.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="JSON file with settings (keys are option names, e.g. \"http_api_port\"); "
+        "command-line options override it. The service never writes this file. "
+        "server/server.defaults.json lists every setting with its default",
     )
-    parser.add_argument("-Out", "--out", type=Path, help="optional ndjson event log")
-    parser.add_argument(
-        "-PreviewBytes",
-        "--preview-bytes",
-        type=int,
-        default=64,
-        help="hex bytes to include per receive event",
+    group.add_argument("--print-config", action="store_true", help="print the effective settings as JSON and exit")
+    group.add_argument("--print-defaults", action="store_true", help="print every setting with its default and exit")
+    group.add_argument(
+        "--write-defaults",
+        action="store_true",
+        help="rewrite server/server.defaults.json from the defaults in this file and exit",
     )
-    parser.add_argument(
-        "-IdlePingSeconds",
-        "--idle-ping-seconds",
-        type=float,
-        default=0,
-        help="send a single NUL byte after this many idle seconds; 0 disables writes",
+    group.add_argument(
+        "--runtime-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="where the running service publishes its pid and API addresses for the GUI and CLI "
+        "(default: server.runtime.json next to --config, else configs/server.runtime.json); "
+        "removed on exit",
     )
-    parser.add_argument(
-        "-AckPayloads",
+
+    group = parser.add_argument_group("trackers")
+    group.add_argument("--bind", default="0.0.0.0", help="address the tracker TCP and UDP ports listen on")
+    group.add_argument(
+        "--ports", type=parse_ports, default=[9005, 3680, 8053, 15680], help="comma-separated tracker TCP ports"
+    )
+    group.add_argument("--udp-pose-port", type=int, default=9005, help="tracker UDP pose port; 0 disables")
+    group.add_argument(
         "--ack-payloads",
-        default="",
-        help="comma-separated ASCII payloads to send once after the first receive on port 9005",
+        type=parse_payload_list,
+        default=DEFAULT_ACK_PAYLOADS,
+        help="comma-separated commands sent to each tracker on TCP 9005; {unix} becomes the current time",
     )
-    parser.add_argument(
+    group.add_argument(
         "--ack-on-connect",
-        action="store_true",
-        help="send --ack-payloads immediately when TCP 9005 connects, before waiting for tracker data",
+        action=flag,
+        default=True,
+        help="send --ack-payloads as soon as TCP 9005 connects (otherwise after the first data)",
     )
-    parser.add_argument(
-        "-AckSlotSize",
-        "--ack-slot-size",
+    group.add_argument("--ack-slot-size", type=int, default=128, help="slot size of command frames")
+
+    group = parser.add_argument_group("pose output to the SteamVR driver")
+    group.add_argument(
+        "--pose-forward-serial-route",
+        type=parse_host_port,
+        default="auto",
+        metavar="HOST:PORT",
+        help="UDP address of the SteamVR driver; every tracker is sent there tagged with its serial. "
+        "\"auto\": pick a free port from --steamvr-udp-start-port, write it into the driver's settings "
+        "and register the driver with SteamVR. HOST:PORT leaves the driver alone; empty disables pose output",
+    )
+    group.add_argument(
+        "--steamvr-udp-start-port",
         type=int,
-        default=128,
-        help="fixed slot size for ACK frames, using 01 <len> <payload> padding",
+        default=5557,
+        help="auto route: first UDP port tried for the SteamVR driver",
     )
-    parser.add_argument(
-        "-ConsoleRecvLimit",
-        "--console-recv-limit",
-        type=int,
-        default=-1,
-        help="max recv events to print to console; -1 prints all, file logging is unchanged",
+    group.add_argument(
+        "--steamvr-driver-package",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="auto route: the built driver package to configure and register "
+        "(default: steamvr_driver/build/utk_wifi_tracker in this repository, put there by the app's BuildDriver)",
     )
-    parser.add_argument(
-        "-FullPayloadHex",
-        "--full-payload-hex",
-        action="store_true",
-        help="include full recv payload_hex in the ndjson log; console still uses preview_hex",
+    group.add_argument("--pose-forward-format", choices=("json", "binary"), default="binary", help="pose packet format")
+    group.add_argument(
+        "--pose-forward-peer-ip", default="", help="only forward poses from this tracker IP; empty forwards all"
     )
-    parser.add_argument(
-        "--realtime",
-        action="store_true",
-        help="optimize for live use: suppress per-recv logging and avoid per-event file flush",
+    group.add_argument(
+        "--pose-forward-include-zero", action=flag, default=True, help="forward poses whose x/y/z are all zero"
     )
-    parser.add_argument(
+    group.add_argument(
+        "--minimal-pose-json", action=flag, default=True, help="json format only: send just the fields the driver uses"
+    )
+    group.add_argument(
         "--forward-burst-mode",
         choices=("all", "latest", "paced"),
-        default="all",
-        help="forward every decoded frame, only the latest frame, or pace batch frames by device time",
+        default="paced",
+        help="send every frame of a burst, only the newest, or pace them over time",
     )
-    parser.add_argument(
-        "--paced-max-delay-ms",
-        type=float,
-        default=30.0,
-        help="max future delay for --forward-burst-mode paced",
-    )
-    parser.add_argument(
-        "--paced-target-hz",
-        type=float,
-        default=60.0,
-        help="target local UDP send rate for --forward-burst-mode paced; 0 uses device frame spacing",
-    )
-    parser.add_argument(
+    group.add_argument("--paced-target-hz", type=float, default=50.0, help="paced mode: output rate; 0 follows the device")
+    group.add_argument("--paced-max-delay-ms", type=float, default=45.0, help="paced mode: longest delay of a frame")
+    group.add_argument(
         "--paced-backlog-collapse-ms",
         type=float,
         default=8.0,
-        help="if paced output is already this far behind schedule, drop queued old frames and send only the newest",
+        help="paced mode: when this far behind, drop queued frames and send the newest",
     )
-    parser.add_argument(
-        "--minimal-pose-json",
-        action="store_true",
-        help="forward only fields needed by the OpenVR bridge",
+
+    group = parser.add_argument_group("APIs")
+    group.add_argument(
+        "--control-api-bind",
+        default="127.0.0.1",
+        help="address of the JSON Lines API used by the SteamVR driver (no authentication: keep it on loopback)",
     )
-    parser.add_argument(
-        "--pose-forward-format",
-        choices=("json", "binary"),
-        default="json",
-        help="UDP pose packet format; binary is the lowest-overhead OpenVR bridge path",
+    group.add_argument("--control-api-port", type=int, default=19005, help="JSON Lines API port; 0 disables")
+    group.add_argument("--http-api-bind", default="127.0.0.1", help="address of the HTTP API")
+    group.add_argument("--http-api-port", type=int, default=19006, help="HTTP API port; 0 disables")
+    group.add_argument(
+        "--http-api-key",
+        default="",
+        help="key HTTP clients must send as \"Authorization: Bearer <key>\"; "
+        "empty uses --http-api-key-file",
     )
-    parser.add_argument(
-        "--pose-forward-udp",
-        type=parse_host_port,
+    group.add_argument(
+        "--http-api-key-file",
+        type=Path,
         default=None,
-        metavar="HOST:PORT",
-        help="forward parsed 02 25 pose-like frames as JSON UDP packets",
+        metavar="PATH",
+        help="file holding the HTTP API key, created with a random key when missing "
+        "(default: http_api_key.txt next to --config, else configs/http_api_key.txt)",
     )
-    parser.add_argument(
-        "--pose-forward-peer-ip",
-        default="",
-        help="only forward pose frames from this tracker IP; empty forwards all peers",
-    )
-    parser.add_argument(
-        "--pose-forward-map",
-        type=parse_peer_forward_map,
-        default={},
-        metavar="PEER_IP=HOST:PORT,...",
-        help="forward each tracker IP to a distinct UDP target; overrides --pose-forward-udp for listed peers",
-    )
-    parser.add_argument(
-        "--pose-forward-auto-map",
-        type=parse_host_port,
+
+    group = parser.add_argument_group("logging")
+    group.add_argument(
+        "--log-dir",
+        type=Path,
         default=None,
-        metavar="HOST:STARTPORT",
-        help="auto-assign each new tracker IP to HOST:STARTPORT, HOST:STARTPORT+1, ...",
+        metavar="PATH",
+        help="folder for this service's logs: utk_keepalive_<time>.ndjson per run, plus "
+        "keepalive_<time>.stdout.log / .stderr.log with --background (default: logs/ in the repository; "
+        "a relative path is taken from the repository)",
     )
-    parser.add_argument(
-        "--pose-forward-include-zero",
+    group.add_argument(
+        "--log-keep-runs",
+        type=int,
+        default=10,
+        help="starting the service removes the logs of runs older than the last N (this one included) "
+        "from --log-dir; 0 keeps everything",
+    )
+    group.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="write the event log to this file instead of a new file in --log-dir",
+    )
+    group.add_argument(
+        "--background",
         action="store_true",
-        help="forward 02 25 frames even when x/y/z are all zero",
+        help="running without a console (how the app starts the service): once it is listening, stdout "
+        "and stderr go to files in --log-dir and events are not echoed",
     )
-    parser.add_argument("--binding-file", type=Path, default=None,
-                        help="persist tracker serial to virtual slot bindings (requires auto-map)")
-    parser.add_argument("--binding-slot-count", type=int, default=10)
-    parser.add_argument(
-        "--ready-payloads",
-        default="",
-        help="experimental comma-separated ASCII payloads to send once after valid 02 25 pose frames are observed",
+    group.add_argument(
+        "--debug-log",
+        action=flag,
+        default=False,
+        help="log detailed diagnostics (per-receive events, raw hex, full periodic stats)",
     )
-    parser.add_argument(
-        "--ready-after-valid-frames",
-        type=int,
-        default=30,
-        help="valid 02 25 frames required before sending --ready-payloads",
+    group.add_argument(
+        "--realtime",
+        action=flag,
+        default=True,
+        help="live use: no per-receive events and no flush after each log line",
     )
-    parser.add_argument(
-        "--control-refresh-payloads",
-        default="",
-        help="experimental comma-separated ASCII payloads to repeat on TCP 9005 while connected",
-    )
-    parser.add_argument(
-        "--control-refresh-seconds",
+    group.add_argument("--full-payload-hex", action=flag, default=False, help="debug: log whole received payloads")
+    group.add_argument("--preview-bytes", type=int, default=64, help="hex bytes shown per logged payload")
+    group.add_argument("--console-echo", action=flag, default=True, help="print events to stdout")
+    group.add_argument("--console-recv-limit", type=int, default=-1, help="receive events to print; -1 prints all")
+    group.add_argument(
+        "--log-max-mb",
         type=float,
-        default=0,
-        help="seconds between --control-refresh-payloads sends; 0 disables",
+        default=64.0,
+        help="move the log to <out>.1, <out>.2, ... at this size and continue; 0 never splits",
     )
-    parser.add_argument(
-        "--control-refresh-start-delay-seconds",
+    group.add_argument("--latency-stats-seconds", type=float, default=1.0, help="periodic stats interval; 0 disables")
+    group.add_argument(
+        "--stale-peer-seconds",
         type=float,
-        default=0,
-        help="delay before the first control refresh send after TCP 9005 connect",
+        default=30.0,
+        help="drop gone trackers from periodic stats after this long; 0 keeps them",
     )
-    parser.add_argument(
-        "--latency-stats-seconds",
-        type=float,
-        default=5.0,
-        help="write low-rate latency_stats summaries; 0 disables",
-    )
-    parser.add_argument(
-        "--control-api-port",
-        type=int,
-        default=19005,
-        help="localhost TCP control API port for one-shot UI commands; 0 disables",
-    )
-    return parser.parse_args()
+    return parser
+
+
+def parse_payload_list(value: object) -> str:
+    if isinstance(value, list):
+        value = ",".join(str(item) for item in value)
+    return ",".join(item.strip() for item in str(value).split(",") if item.strip())
+
+
+def config_value(action: argparse.Action, key: str, value: object) -> object:
+    """Turn one config-file value into what the command-line option would have produced."""
+    if isinstance(action, (argparse.BooleanOptionalAction, argparse._StoreTrueAction)):
+        if not isinstance(value, bool):
+            raise ValueError(f"{key}: expected true or false")
+        return value
+    if value is None:
+        if action.default is None:
+            return None
+        if action.type is parse_host_port:
+            return None
+        raise ValueError(f"{key}: null is not allowed")
+    if isinstance(value, bool):
+        raise ValueError(f"{key}: expected a {action.type.__name__ if action.type else 'string'}, not true/false")
+    if action.dest == "ports" and isinstance(value, list):
+        value = ",".join(str(item) for item in value)
+    if action.dest == "ack_payloads":
+        return parse_payload_list(value)
+    if isinstance(value, (list, dict)):
+        raise ValueError(f"{key}: unexpected {type(value).__name__}")
+    converter = action.type or str
+    try:
+        result = converter(str(value)) if converter in (parse_ports, parse_host_port, Path, str) else converter(value)
+    except (TypeError, ValueError, argparse.ArgumentTypeError) as exc:
+        raise ValueError(f"{key}: {exc}") from None
+    if action.choices and result not in action.choices:
+        raise ValueError(f"{key}: must be one of {', '.join(action.choices)}")
+    return result
+
+
+def config_error(message: str) -> None:
+    print(f"utk_keepalive_server: {message}", file=sys.stderr, flush=True)
+    raise SystemExit(2)
+
+
+def load_config(parser: argparse.ArgumentParser, path: Path) -> dict[str, object]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+    except FileNotFoundError:
+        config_error(f"config file not found: {path}")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        config_error(f"cannot read config {path}: {exc}")
+    if not isinstance(raw, dict):
+        config_error(f"config {path}: expected a JSON object")
+    actions = {action.dest: action for action in parser._actions if action.dest not in COMMAND_LINE_ONLY}
+    actions.pop("help", None)
+    values: dict[str, object] = {}
+    for key, value in raw.items():
+        dest = str(key).strip().lstrip("-").replace("-", "_")
+        if dest.startswith("_") or str(key).startswith("//"):
+            continue  # comments, e.g. "_note" or "//"
+        if dest not in actions:
+            config_error(f"config {path}: unknown setting \"{key}\"")
+        try:
+            values[dest] = config_value(actions[dest], str(key), value)
+        except ValueError as exc:
+            config_error(f"config {path}: {exc}")
+    return values
+
+
+def settings_as_json(args: argparse.Namespace, parser: argparse.ArgumentParser, redact: bool = True) -> dict[str, object]:
+    """Settings by option name, as a config file would hold them."""
+    result: dict[str, object] = {}
+    for action in parser._actions:
+        dest = action.dest
+        if dest in COMMAND_LINE_ONLY or dest == "help":
+            continue
+        value = getattr(args, dest)
+        if isinstance(value, Path):
+            value = str(value)
+        elif isinstance(value, tuple):
+            value = f"{value[0]}:{value[1]}"
+        if redact and dest in SECRET_OPTIONS and value:
+            value = "(set)"
+        result[dest] = value
+    return result
+
+
+def resolve_http_api_key(args: argparse.Namespace) -> tuple[str, str]:
+    """Return (key, where it came from); creates the key file with a random key when needed."""
+    if args.http_api_key:
+        return args.http_api_key, "config"
+    path: Path = args.http_api_key_file
+    try:
+        key = path.read_text(encoding="utf-8-sig").strip()
+    except FileNotFoundError:
+        key = ""
+    if not key:
+        key = secrets.token_urlsafe(32)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key + "\n", encoding="utf-8")
+        return key, "generated"
+    return key, "file"
+
+
+def write_json_file(path: Path, data: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    os.replace(temp, path)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_parser()
+    pre, _ = parser.parse_known_args(argv)
+    if pre.config is not None:
+        parser.set_defaults(**load_config(parser, pre.config))
+    args = parser.parse_args(argv)
+    base_dir = args.config.resolve().parent if args.config is not None else DEFAULT_CONFIG_DIR
+    if args.runtime_file is None:
+        args.runtime_file = base_dir / "server.runtime.json"
+    if args.http_api_key_file is None:
+        args.http_api_key_file = base_dir / "http_api_key.txt"
+    args.settings = settings_as_json(args, parser)
+    if args.steamvr_driver_package is None:
+        args.steamvr_driver_package = DRIVER_DIR / "build" / "utk_wifi_tracker"
+    args.log_dir = REPO_ROOT / (args.log_dir if args.log_dir is not None else "logs")
+    if args.background:
+        args.console_echo = False
+    return args
+
+
+def default_settings() -> dict[str, object]:
+    parser = build_parser()
+    return settings_as_json(parser.parse_args([]), parser)
 
 
 class EventLog:
@@ -242,28 +393,73 @@ class EventLog:
         path: Path | None,
         console_recv_limit: int = -1,
         flush_each_write: bool = True,
+        debug: bool = False,
+        console_echo: bool = True,
+        max_bytes: int = 0,
     ) -> None:
+        self._path = path
         self._file: TextIO | None = None
         self._console_recv_limit = console_recv_limit
         self._console_recv_count = 0
         self._flush_each_write = flush_each_write
+        self.debug_enabled = debug
+        self._console_echo = console_echo
+        self._max_bytes = max_bytes
+        self._file_bytes = 0
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             self._file = path.open("a", encoding="utf-8")
+            self._file_bytes = self._file.tell()
+
+    def _next_part_path(self) -> Path:
+        assert self._path is not None
+        index = 1
+        while True:
+            candidate = self._path.with_name(f"{self._path.name}.{index}")
+            if not candidate.exists():
+                return candidate
+            index += 1
+
+    def _rotate(self) -> None:
+        # The active path stays the same (the GUI tails the file named by --out);
+        # the full file becomes the next numbered part. Parts are never deleted here:
+        # removing old runs is the app's log rotation setting.
+        assert self._file is not None and self._path is not None
+        self._file.close()
+        try:
+            os.replace(self._path, self._next_part_path())
+        except OSError:
+            # Another process holds the file without delete sharing: keep appending
+            # to it and try again after another max_bytes.
+            pass
+        self._file = self._path.open("a", encoding="utf-8")
+        self._file_bytes = 0
+
+    def debug(self, event: dict[str, object]) -> None:
+        """Write an event only when --debug-log is enabled."""
+        if self.debug_enabled:
+            self.write(event)
 
     def write(self, event: dict[str, object]) -> None:
         event = {"time_ns": time.time_ns(), **event}
+        if not self.debug_enabled:
+            # Raw bytes are only useful for protocol captures.
+            event.pop("preview_hex", None)
+            event.pop("payload_hex", None)
         line = json.dumps(event, separators=(",", ":"))
-        should_print = True
-        if event.get("event") == "recv" and self._console_recv_limit >= 0:
+        should_print = self._console_echo
+        if should_print and event.get("event") == "recv" and self._console_recv_limit >= 0:
             self._console_recv_count += 1
             should_print = self._console_recv_count <= self._console_recv_limit
         if should_print:
             print(line, flush=True)
         if self._file:
             self._file.write(line + "\n")
+            self._file_bytes += len(line) + 1
             if self._flush_each_write:
                 self._file.flush()
+            if self._max_bytes > 0 and self._file_bytes >= self._max_bytes:
+                self._rotate()
 
     def close(self) -> None:
         if self._file:
@@ -314,6 +510,10 @@ def control_command_family(command: str) -> str:
     if upper.startswith(("ANI", "ATW", "FW", "PAS", "WC", "WH", "WS")):
         return "wifi_control"
     return "other"
+
+
+# Tracker identity replies (serials, hardware, firmware) read by the GUI device list.
+IDENTITY_COMMAND_PREFIXES = ("recv:NADS", "recv:NASS", "recv:NAPI", "recv:NAV")
 
 
 class Scheme5ControlObserver:
@@ -476,7 +676,27 @@ class Scheme5ControlObserver:
             state["last_udp_pose_ns"] = now_ns
         state["last_update_ns"] = now_ns
 
-    def snapshots(self, now_ns: int) -> list[dict[str, object]]:
+    def prune_stale(self, now_ns: int, stale_seconds: float) -> None:
+        # Each reconnect uses a new ephemeral source port, so disconnected peer:port
+        # entries would otherwise pile up and be re-logged on every snapshot forever.
+        if stale_seconds <= 0:
+            return
+        stale_ns = int(stale_seconds * 1_000_000_000)
+        for peer in list(self._peers):
+            state = self._peers[peer]
+            if state["tcp_connected"]:
+                continue
+            last_update_ns = state.get("last_update_ns")
+            if last_update_ns is None or now_ns - int(last_update_ns) > stale_ns:
+                del self._peers[peer]
+
+    def snapshots(
+        self,
+        now_ns: int,
+        stale_seconds: float = 0,
+        detailed: bool = True,
+    ) -> list[dict[str, object]]:
+        self.prune_stale(now_ns, stale_seconds)
         events = []
         for peer in sorted(self._peers):
             state = self._peers[peer]
@@ -488,6 +708,27 @@ class Scheme5ControlObserver:
                 last_tcp_recv_age_ms,
                 last_udp_pose_age_ms,
             )
+            if not detailed:
+                # Only what the GUI device list reads (state, ages, identity replies).
+                commands = state["tcp_control_commands"]
+                assert isinstance(commands, dict)
+                events.append(
+                    {
+                        "event": "scheme5_control_state",
+                        "peer": peer,
+                        "readiness_phase": readiness_phase,
+                        "readiness_blocker": readiness_blocker,
+                        "tcp_connected": state["tcp_connected"],
+                        "last_tcp_port": state["last_tcp_port"],
+                        "last_control_command": state["last_control_command"],
+                        "tcp_control_commands": {
+                            key: count for key, count in commands.items() if key.startswith(IDENTITY_COMMAND_PREFIXES)
+                        },
+                        "last_tcp_recv_age_ms": last_tcp_recv_age_ms,
+                        "last_udp_pose_age_ms": last_udp_pose_age_ms,
+                    }
+                )
+                continue
             events.append(
                 {
                     "event": "scheme5_control_state",
@@ -598,6 +839,41 @@ def status_name_from_nibble(status_nibble: int) -> str:
     if status_nibble == 0x03:
         return "invalid_position"
     return "unknown"
+
+
+BATTERY_RESEND_NS = 5_000_000_000
+
+
+def battery_percent_from_frame(frame: bytes) -> int | None:
+    """Battery % carried by status frames.
+
+    Frames whose type byte (frame[3]) has bit 7 clear are status frames sent about
+    twice a second; (type & 0x7F) * 2 is the battery level in 2 % steps
+    (0x27 -> 78 %, 0x32 -> 100 %). See docs/battery_research.md.
+    """
+    if len(frame) < 4:
+        return None
+    flags = frame[3]
+    if flags & 0x80:
+        return None
+    percent = (flags & 0x7F) * 2
+    return percent if percent <= 100 else None
+
+
+SERIAL_ENVELOPE_MAGIC = b"UTKS"
+SERIAL_ENVELOPE_VERSION = 1
+_SAFE_SERIAL = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def is_safe_serial(serial: str) -> bool:
+    # SteamVR uses the serial as a device key and in file names.
+    return bool(_SAFE_SERIAL.match(serial))
+
+
+def build_serial_envelope(serial: str, inner: bytes) -> bytes:
+    """UTKS envelope: magic, version, serial length, ASCII serial, then the inner UTKP/UTKB/JSON packet."""
+    raw = serial.encode("ascii")
+    return struct.pack("<4sBB", SERIAL_ENVELOPE_MAGIC, SERIAL_ENVELOPE_VERSION, len(raw)) + raw + inner
 
 
 def flags_label(flags: int) -> str:
@@ -830,6 +1106,8 @@ class PeerLatencyWindow:
         self.pose_status_counts: defaultdict[str, int] = defaultdict(int)
         self.peripheral_flag_counts: defaultdict[str, int] = defaultdict(int)
         self.tail38_hi_counts: defaultdict[str, int] = defaultdict(int)
+        # Latest battery % from status frames; kept across windows.
+        self.battery_percent: int | None = None
 
     def observe_recv(self, recv_time_ns: int, stats: dict[str, object]) -> None:
         self.recv_count += 1
@@ -851,6 +1129,8 @@ class PeerLatencyWindow:
                 for value, count in values.items():
                     if isinstance(value, str) and isinstance(count, int):
                         counter[value] += count
+        if stats.get("battery_percent") is not None:
+            self.battery_percent = int(stats["battery_percent"])  # type: ignore[arg-type]
         self.burst_sizes.append(int(stats.get("frames", 0)))
         if self.last_recv_time_ns is not None:
             self.recv_intervals_ms.append((recv_time_ns - self.last_recv_time_ns) / 1_000_000.0)
@@ -897,6 +1177,22 @@ class PeerLatencyWindow:
         self.pose_status_counts.clear()
         self.peripheral_flag_counts.clear()
         self.tail38_hi_counts.clear()
+
+    def compact_snapshot(self, peer: str, now_ns: int) -> dict[str, object]:
+        # Only what the GUI device list reads.
+        return {
+            "event": "latency_stats",
+            "peer": peer,
+            "frame_count": self.frame_count,
+            "valid_frame_count": self.valid_frame_count,
+            "pose_status_counts": dict(sorted(self.pose_status_counts.items())),
+            "battery_percent": self.battery_percent,
+            "last_recv_age_ms": (
+                round((now_ns - self.last_recv_time_ns) / 1_000_000.0, 3)
+                if self.last_recv_time_ns is not None
+                else None
+            ),
+        }
 
     def snapshot(self, peer: str, now_ns: int, window_seconds: float) -> dict[str, object]:
         recv_intervals = list(self.recv_intervals_ms)
@@ -946,6 +1242,7 @@ class PeerLatencyWindow:
             "paced_delay_ms_p50": round(percentile(paced_delays, 0.50), 3) if paced_delays else None,
             "paced_delay_ms_p90": round(percentile(paced_delays, 0.90), 3) if paced_delays else None,
             "paced_delay_ms_p99": round(percentile(paced_delays, 0.99), 3) if paced_delays else None,
+            "battery_percent": self.battery_percent,
             "last_recv_age_ms": (
                 round((now_ns - self.last_recv_time_ns) / 1_000_000.0, 3)
                 if self.last_recv_time_ns is not None
@@ -957,43 +1254,22 @@ class PeerLatencyWindow:
 class PoseForwarder:
     def __init__(
         self,
-        target: tuple[str, int] | None,
+        serial_route: tuple[str, int] | None,
         include_zero: bool,
         peer_ip: str = "",
-        peer_targets: dict[str, tuple[str, int]] | None = None,
-        auto_map_start: tuple[str, int] | None = None,
         burst_mode: str = "all",
         minimal_payload: bool = False,
         paced_max_delay_ms: float = 30.0,
         paced_target_hz: float = 60.0,
         paced_backlog_collapse_ms: float = 8.0,
         forward_format: str = "json",
-        binding_file: Path | None = None,
-        binding_slot_count: int = 10,
     ) -> None:
-        self._binding_file = binding_file
-        self._binding_slot_count = binding_slot_count
+        # peer_ip -> tracker serial (from NADS<serial> on the control channel)
         self._serials: dict[str, str] = {}
-        self._bindings: dict[str, int] = {}
-        if binding_file:
-            if not auto_map_start or peer_targets or target:
-                raise ValueError("binding-file requires auto-map without explicit forwarding targets")
-            if binding_slot_count < 1 or auto_map_start[1] + binding_slot_count - 1 > 65535:
-                raise ValueError("invalid binding slot range")
-            if binding_file.exists():
-                self._bindings = json.loads(binding_file.read_text(encoding="utf-8"))
-                if (not isinstance(self._bindings, dict)
-                        or any(not isinstance(k, str) or not k or type(v) is not int
-                               or not 1 <= v <= binding_slot_count for k, v in self._bindings.items())
-                        or len(set(self._bindings.values())) != len(self._bindings)):
-                    raise ValueError("invalid or duplicate tracker bindings")
-        self._target = target
+        # Every tracker goes to this one SteamVR driver port, tagged with its serial.
+        self._serial_route = serial_route
         self._include_zero = include_zero
         self._peer_ip = peer_ip.strip()
-        self._peer_targets = peer_targets or {}
-        self._auto_map_start = auto_map_start
-        self._auto_assignments: dict[str, tuple[str, int]] = {}
-        self._auto_next_port = auto_map_start[1] if auto_map_start else 0
         self._burst_mode = burst_mode
         self._minimal_payload = minimal_payload
         self._forward_format = forward_format
@@ -1006,51 +1282,35 @@ class PoseForwarder:
         self._latency_windows: dict[str, PeerLatencyWindow] = defaultdict(PeerLatencyWindow)
         self.forwarded = 0
         self.skipped_zero = 0
+        self.battery_sent = 0
+        # peer_ip -> (battery_percent, last_sent_monotonic_ns)
+        self._battery: dict[str, tuple[int, int]] = {}
         self.skipped_burst = 0
-        if target or self._peer_targets or auto_map_start:
+        if serial_route:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     @property
     def enabled(self) -> bool:
-        return self._sock is not None and (
-            self._target is not None or bool(self._peer_targets) or self._auto_map_start is not None
-        )
+        return self._sock is not None and self._serial_route is not None
+
+    def serial_for_peer(self, peer: str) -> str | None:
+        return self._serials.get(peer.split(":", 1)[0])
+
+    def ip_for_serial(self, serial: str) -> str | None:
+        for ip, known in self._serials.items():
+            if known == serial:
+                return ip
+        return None
 
     def target_for_peer(self, peer: str) -> tuple[str, int] | None:
-        peer_ip = peer.split(":", 1)[0]
-        if self._binding_file:
-            serial = self._serials.get(peer_ip)
-            if not serial:
-                return None
-            slot = self._bindings.get(serial)
-            if slot is None:
-                slot = next((i for i in range(1, self._binding_slot_count + 1)
-                             if i not in self._bindings.values()), None)
-                if slot is None:
-                    return None
-                bindings = {**self._bindings, serial: slot}
-                self._binding_file.parent.mkdir(parents=True, exist_ok=True)
-                temporary = self._binding_file.with_suffix(".tmp")
-                temporary.write_text(json.dumps(bindings, indent=2) + "\n", encoding="utf-8")
-                temporary.replace(self._binding_file)
-                self._bindings = bindings
-            return (self._auto_map_start[0], self._auto_map_start[1] + slot - 1)
-        explicit_target = self._peer_targets.get(peer_ip)
-        if explicit_target:
-            return explicit_target
-        if self._auto_map_start:
-            assigned = self._auto_assignments.get(peer_ip)
-            if assigned:
-                return assigned
-            target = (self._auto_map_start[0], self._auto_next_port)
-            self._auto_next_port += 1
-            self._auto_assignments[peer_ip] = target
-            return target
-        return self._target
+        # Nothing is sent until the tracker's serial is known: the driver keys devices by it.
+        if self._serial_route and peer.split(":", 1)[0] in self._serials:
+            return self._serial_route
+        return None
 
     def observe_identity(self, peer: str, data: bytes, buffer: bytearray) -> None:
-        if not self._binding_file:
-            return
+        # Tracker serial (NADS<serial>) tags every packet sent to the SteamVR driver
+        # in serial-route mode, so each tracker becomes the device with its own SN.
         buffer.extend(data)
         while len(buffer) >= 2:
             if buffer[0] != 1 or not 0 < buffer[1] <= 126:
@@ -1061,13 +1321,27 @@ class PoseForwarder:
                 break
             command = bytes(buffer[2:2 + length]).decode("ascii", errors="replace")
             del buffer[:length + 2]
-            if command.startswith("NADS") and command[4:] and all(32 <= ord(c) <= 126 for c in command):
+            if command.startswith("NADS") and is_safe_serial(command[4:]):
                 ip = peer.split(":", 1)[0]
                 serial = command[4:]
                 for previous_ip in list(self._serials):
                     if self._serials[previous_ip] == serial:
                         del self._serials[previous_ip]
                 self._serials[ip] = serial
+
+    def forget_identity(self, peer_ip: str) -> None:
+        self._serials.pop(peer_ip, None)
+
+    def send_packet(self, packet: bytes, target: tuple[str, int], peer: str) -> bool:
+        """Send one driver packet; in serial-route mode wrap it in the UTKS serial envelope."""
+        assert self._sock is not None
+        if self._serial_route:
+            serial = self.serial_for_peer(peer)
+            if not serial:
+                return False
+            packet = build_serial_envelope(serial, packet)
+        self._sock.sendto(packet, target)
+        return True
 
     @staticmethod
     def parse_frame_stats(frame: bytes) -> dict[str, int]:
@@ -1101,8 +1375,6 @@ class PoseForwarder:
         peer_ip = peer.split(":", 1)[0]
         if self._peer_ip and peer_ip != self._peer_ip:
             return stats
-        if self._peer_targets and peer_ip not in self._peer_targets and not self._auto_map_start:
-            return stats
         pending_payloads: list[tuple[dict[str, object], tuple[str, int], int]] = []
         latest_frame: bytes | None = None
         latest_source = ""
@@ -1130,6 +1402,10 @@ class PoseForwarder:
                 value = int(frame_stats[value_key])
                 label = f"0x{value:02x}"
                 counts[label] = int(counts.get(label, 0)) + 1
+            battery_percent = battery_percent_from_frame(frame)
+            if battery_percent is not None:
+                stats["battery_percent"] = battery_percent
+                self.observe_battery(peer, battery_percent)
             x, y, z = struct.unpack("<fff", frame[4:16])
             if not self._include_zero and x == 0.0 and y == 0.0 and z == 0.0:
                 self.skipped_zero += 1
@@ -1227,13 +1503,38 @@ class PoseForwarder:
             float(payload.get("wz_raw", 0.0)),
         )
 
+    @staticmethod
+    def build_battery_packet(battery_percent: int, charging: bool = False) -> bytes:
+        # 8 bytes: "UTKB", version, percent (0-100), flags (bit0 = charging), reserved.
+        # Older drivers ignore it: it is neither a UTKP pose nor a JSON pose.
+        return struct.pack("<4sBBBx", b"UTKB", 1, battery_percent & 0xFF, 0x01 if charging else 0x00)
+
+    def observe_battery(self, peer: str, battery_percent: int) -> None:
+        """Forward the tracker's battery level when it changes, and every few seconds."""
+        if not self.enabled:
+            return
+        peer_ip = peer.split(":", 1)[0]
+        now_ns = time.monotonic_ns()
+        previous = self._battery.get(peer_ip)
+        if previous is not None and previous[0] == battery_percent and now_ns - previous[1] < BATTERY_RESEND_NS:
+            return
+        target = self.target_for_peer(peer)
+        if target is None or self._sock is None:
+            return
+        # The tracker stops charging while it is tracking, so charging is always false here.
+        if not self.send_packet(self.build_battery_packet(battery_percent), target, peer):
+            return
+        self._battery[peer_ip] = (battery_percent, now_ns)
+        self.battery_sent += 1
+
     def send_pose_payload(self, payload: dict[str, object], target: tuple[str, int], peer: str) -> None:
         assert self._sock is not None
         if self._forward_format == "binary":
             packet = self.build_binary_pose_payload(payload)
         else:
             packet = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self._sock.sendto(packet, target)
+        if not self.send_packet(packet, target, peer):
+            return
         self.forwarded += 1
         if peer:
             self._latency_windows[peer].observe_udp_send(
@@ -1319,13 +1620,34 @@ class PoseForwarder:
             return
         self._latency_windows[peer].observe_recv(recv_time_ns, stats)
 
-    def latency_snapshots(self, now_ns: int, window_seconds: float) -> list[dict[str, object]]:
+    def latency_snapshots(
+        self,
+        now_ns: int,
+        window_seconds: float,
+        stale_seconds: float = 0,
+        detailed: bool = True,
+    ) -> list[dict[str, object]]:
         snapshots = []
+        if stale_seconds > 0:
+            stale_ns = int(stale_seconds * 1_000_000_000)
+            for peer in list(self._latency_windows):
+                window = self._latency_windows[peer]
+                last_ns = max(window.last_recv_time_ns or 0, window.last_udp_send_time_ns or 0)
+                idle = window.recv_count == 0 and window.udp_send_count == 0
+                if idle and now_ns - last_ns > stale_ns:
+                    del self._latency_windows[peer]
         for peer in sorted(self._latency_windows):
             window = self._latency_windows[peer]
-            snapshots.append(window.snapshot(peer, now_ns, window_seconds))
+            if detailed:
+                snapshots.append(window.snapshot(peer, now_ns, window_seconds))
+            else:
+                snapshots.append(window.compact_snapshot(peer, now_ns))
             window.reset_window()
         return snapshots
+
+    def peek_latency_snapshots(self, now_ns: int) -> list[dict[str, object]]:
+        """Compact per-peer stats without resetting the windows the stats log reports."""
+        return [self._latency_windows[peer].compact_snapshot(peer, now_ns) for peer in sorted(self._latency_windows)]
 
     def forward_recv(self, event_time_ns: int, peer: str, data: bytes, stream_buffer: bytearray) -> dict[str, object]:
         frames = [(frame, "raw_0225_tcp") for frame in iter_0225_frames_from_stream(stream_buffer, data)]
@@ -1333,57 +1655,6 @@ class PoseForwarder:
 
     def forward_datagram(self, event_time_ns: int, peer: str, data: bytes) -> dict[str, object]:
         return self.forward_frames(event_time_ns, peer, list(iter_pose_frames_from_datagram(data)))
-
-
-async def idle_writer(
-    writer: asyncio.StreamWriter,
-    seconds: float,
-    log: EventLog,
-    peer: str,
-    port: int,
-) -> None:
-    if seconds <= 0:
-        return
-    while True:
-        await asyncio.sleep(seconds)
-        writer.write(b"\x00")
-        await writer.drain()
-        log.write({"event": "idle_ping", "peer": peer, "port": port, "bytes": 1})
-
-
-async def control_refresh_writer(
-    writer: asyncio.StreamWriter,
-    seconds: float,
-    start_delay_seconds: float,
-    payloads: list[str],
-    slot_size: int,
-    log: EventLog,
-    control_observer: Scheme5ControlObserver,
-    peer: str,
-    port: int,
-    preview_bytes: int,
-) -> None:
-    if port != 9005 or seconds <= 0 or not payloads:
-        return
-    if start_delay_seconds > 0:
-        await asyncio.sleep(start_delay_seconds)
-    while True:
-        for payload in payloads:
-            frame = build_slot(payload, slot_size)
-            writer.write(frame)
-            await writer.drain()
-            control_observer.observe_control_command(peer, payload, "send_control_refresh", time.monotonic_ns())
-            log.write(
-                {
-                    "event": "send_control_refresh",
-                    "peer": peer,
-                    "port": port,
-                    "payload": payload,
-                    "bytes": len(frame),
-                    "preview_hex": frame[:preview_bytes].hex(" "),
-                }
-            )
-        await asyncio.sleep(seconds)
 
 
 async def send_one_shot_control(
@@ -1412,54 +1683,301 @@ async def send_one_shot_control(
     )
 
 
+# One-shot commands the control API can send to trackers.
+# AHT1,1,1,1 is what VIVE Hub's TrackerOnWifi::Identify sends: the tracker blinks its LED.
+CONTROL_API_COMMANDS = {
+    "power_off": "APF",
+    "apf": "APF",
+    "identify": "AHT1,1,1,1",
+}
+# One AHT blink is easy to miss next to the tracker's normal connection blinking,
+# so identify repeats it. A request may override the count and, for experiments,
+# the four AHT values (VIVE Hub always sends 1,1,1,1; their meaning is not known).
+IDENTIFY_DEFAULT_REPEAT = 3
+IDENTIFY_MAX_REPEAT = 10
+IDENTIFY_INTERVAL_SECONDS = 1.0
+# asyncio keeps only weak references to tasks; hold repeats until they finish.
+_background_tasks: set[asyncio.Task] = set()
+_AHT_VALUES = re.compile(r"^\d{1,5}(,\d{1,5}){3}$")
+
+
+def identify_command(request: dict) -> str | None:
+    """The AHT command for an identify request, or None if its values are malformed."""
+    values = request.get("aht")
+    if values is None:
+        return CONTROL_API_COMMANDS["identify"]
+    values = str(values).replace(" ", "")
+    if not _AHT_VALUES.match(values) or any(int(v) > 65535 for v in values.split(",")):
+        return None
+    return "AHT" + values
+
+
+def identify_repeat(request: dict) -> int:
+    try:
+        repeat = int(request.get("repeat", IDENTIFY_DEFAULT_REPEAT))
+    except (TypeError, ValueError):
+        repeat = IDENTIFY_DEFAULT_REPEAT
+    return max(1, min(IDENTIFY_MAX_REPEAT, repeat))
+
+
+async def repeat_control(
+    targets: list[tuple[str, str, asyncio.StreamWriter]],
+    command: str,
+    times: int,
+    slot_size: int,
+    log: EventLog,
+    control_observer: Scheme5ControlObserver,
+    preview_bytes: int,
+) -> None:
+    for _ in range(times):
+        await asyncio.sleep(IDENTIFY_INTERVAL_SECONDS)
+        for _target_ip, peer, target_writer in targets:
+            if target_writer.is_closing():
+                continue
+            try:
+                await send_one_shot_control(
+                    target_writer, command, slot_size, log, control_observer, peer, preview_bytes
+                )
+            except (ConnectionError, OSError, RuntimeError):
+                pass
+
+
+_IDENTITY_FIELDS = (("recv:NADS", "TrackerSN"), ("recv:NASS", "DeviceSN"), ("recv:NAPI", "Hardware"), ("recv:NAV", "Firmware"))
+
+
+def build_device_rows(
+    control_snapshots: list[dict[str, object]],
+    pose_snapshots: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """One row per tracker IP, with the columns the GUI device list shows.
+
+    Mirrors what UTK-WiFiOnly-App.ps1 used to rebuild from the log, read from memory instead.
+    """
+    devices: dict[str, dict[str, object]] = {}
+    online_ports: dict[str, set[str]] = defaultdict(set)
+    seen_ports: dict[str, set[str]] = defaultdict(set)
+
+    def device(peer: object) -> dict[str, object]:
+        ip, _, port = str(peer).partition(":")
+        if port:
+            seen_ports[ip].add(port)
+        return devices.setdefault(
+            ip,
+            {
+                "IP": ip,
+                "TcpPort": None,
+                "State": "seen",
+                "TrackerSN": "",
+                "DeviceSN": "",
+                "Hardware": "",
+                "Firmware": "",
+                "BatteryPercent": None,
+                "LastPoseAgeMs": None,
+                "LastRecvAgeMs": None,
+                "PoseStatus": "",
+                "LastCommand": "",
+            },
+        )
+
+    for snap in control_snapshots:
+        row = device(snap["peer"])
+        ip, _, port = str(snap["peer"]).partition(":")
+        if snap.get("tcp_connected"):
+            online_ports[ip].add(port)
+        commands = snap.get("tcp_control_commands") or {}
+        assert isinstance(commands, dict)
+        tcp_port = snap.get("last_tcp_port")
+        if tcp_port and (int(tcp_port) == 9005 or commands or not row["TcpPort"]):  # type: ignore[arg-type]
+            row["TcpPort"] = int(tcp_port)  # type: ignore[arg-type]
+        if snap.get("readiness_phase"):
+            row["State"] = snap["readiness_phase"]
+        if snap.get("last_udp_pose_age_ms") is not None:
+            row["LastPoseAgeMs"] = snap["last_udp_pose_age_ms"]
+        if snap.get("last_tcp_recv_age_ms") is not None:
+            row["LastRecvAgeMs"] = snap["last_tcp_recv_age_ms"]
+        if snap.get("last_control_command"):
+            row["LastCommand"] = snap["last_control_command"]
+        for name in commands:
+            for prefix, field in _IDENTITY_FIELDS:
+                if str(name).startswith(prefix):
+                    row[field] = str(name)[len(prefix):]
+                    break
+
+    for snap in pose_snapshots:
+        row = device(snap["peer"])
+        if snap.get("last_recv_age_ms") is not None:
+            row["LastPoseAgeMs"] = snap["last_recv_age_ms"]
+        if snap.get("battery_percent") is not None:
+            row["BatteryPercent"] = snap["battery_percent"]
+        counts = snap.get("pose_status_counts") or {}
+        assert isinstance(counts, dict)
+        if counts:
+            row["PoseStatus"] = ",".join(f"{name}:{count}" for name, count in counts.items())
+        if int(snap.get("valid_frame_count") or 0) > 0:  # type: ignore[arg-type]
+            row["State"] = "udp_pose_active"
+
+    # Only trackers connected now: a live TCP connection or poses in the current stats window.
+    # Disconnected peers stay in memory for --stale-peer-seconds and are not listed.
+    ips = [ip for ip in devices if ip in online_ports or devices[ip]["State"] == "udp_pose_active"]
+    rows = []
+    for ip in sorted(ips, key=lambda value: tuple(int(part) if part.isdigit() else 0 for part in value.split("."))):
+        row = devices[ip]
+        if ip in online_ports and row["State"] != "udp_pose_active":
+            row["State"] = "tcp_established"
+            if row["LastPoseAgeMs"] is None:
+                row["LastPoseAgeMs"] = 0
+        ports = online_ports[ip] if ip in online_ports else seen_ports[ip]
+        row["PeerPort"] = ",".join(sorted(ports, key=lambda value: int(value) if value.isdigit() else 0))
+        battery = row["BatteryPercent"]
+        row["Battery"] = f"{battery}%" if battery is not None else ""
+        rows.append(row)
+    return rows
+
+
+class ServerControl:
+    """Everything a running service can be asked to do.
+
+    The JSON Lines control API (for the SteamVR driver) and the HTTP API (for people, the
+    GUI and the CLI) only translate requests into these calls.
+    """
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        log: EventLog,
+        control_observer: Scheme5ControlObserver,
+        pose_forwarder: "PoseForwarder",
+        active_control_writers: dict[str, dict[asyncio.StreamWriter, str]],
+        stop: asyncio.Event,
+    ) -> None:
+        self._args = args
+        self._log = log
+        self._control_observer = control_observer
+        self._pose_forwarder = pose_forwarder
+        self._active_control_writers = active_control_writers
+        self._stop = stop
+        self._started_at = time.time()
+        self._started_ns = time.monotonic_ns()
+        self.started_at_text = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self._started_at))
+
+    def devices(self) -> list[dict[str, object]]:
+        now_ns = time.monotonic_ns()
+        return build_device_rows(
+            self._control_observer.snapshots(now_ns, 0, detailed=False),
+            self._pose_forwarder.peek_latency_snapshots(now_ns),
+        )
+
+    def status(self) -> dict[str, object]:
+        args = self._args
+        serial_route = args.pose_forward_serial_route
+        return {
+            "ok": True,
+            "pid": os.getpid(),
+            "started_at": self.started_at_text,
+            "uptime_seconds": round((time.monotonic_ns() - self._started_ns) / 1e9, 1),
+            "log": str(args.out),
+            "stdout_log": str(args.stdout_log) if args.stdout_log else None,
+            "stderr_log": str(args.stderr_log) if args.stderr_log else None,
+            "debug_log": bool(args.debug_log),
+            "config_file": str(args.config) if args.config else None,
+            "ports": {
+                "tracker_tcp": list(args.ports),
+                "tracker_udp_pose": args.udp_pose_port,
+                "control_api": args.control_api_port,
+                "http_api": args.http_api_port,
+            },
+            "binds": {"tracker": args.bind, "control_api": args.control_api_bind, "http_api": args.http_api_bind},
+            "pose_forward": {
+                "format": args.pose_forward_format,
+                "burst_mode": args.forward_burst_mode,
+                "serial_route": f"{serial_route[0]}:{serial_route[1]}" if serial_route else None,
+            },
+            "steamvr_driver": getattr(args, "steamvr_driver", None),
+            "connected_trackers": len(self.devices()),
+            "settings": args.settings,
+        }
+
+    async def send_command(
+        self, action: str, ip: str = "", serial: str = "", options: dict | None = None
+    ) -> dict[str, object]:
+        """Send "power_off" (alias "apf") or "identify" to one tracker (by IP or serial) or to all."""
+        options = options or {}
+        action = action.strip().lower()
+        if action not in CONTROL_API_COMMANDS:
+            return {"ok": False, "error": "unsupported_action"}
+        command = CONTROL_API_COMMANDS[action]
+        repeat = 1
+        if action == "identify":
+            command = identify_command(options)
+            repeat = identify_repeat(options)
+            if command is None:
+                return {"ok": False, "error": "bad_aht_values"}
+        if serial and not ip:
+            ip = self._pose_forwarder.ip_for_serial(serial) or ""
+            if not ip:
+                return {"ok": False, "error": "unknown_serial", "serial": serial}
+
+        targets: list[tuple[str, str, asyncio.StreamWriter]] = []
+        if ip and ip.lower() != "all":
+            for target_writer, peer in self._active_control_writers.get(ip, {}).items():
+                targets.append((ip, peer, target_writer))
+        else:
+            for target_ip in sorted(self._active_control_writers):
+                for target_writer, peer in self._active_control_writers[target_ip].items():
+                    targets.append((target_ip, peer, target_writer))
+        if not targets:
+            return {"ok": False, "error": "no_connected_target", "ip": ip}
+
+        slot_size = self._args.ack_slot_size
+        preview_bytes = self._args.preview_bytes
+        sent: list[str] = []
+        for target_ip, peer, target_writer in targets:
+            await send_one_shot_control(
+                target_writer, command, slot_size, self._log, self._control_observer, peer, preview_bytes
+            )
+            if target_ip not in sent:
+                sent.append(target_ip)
+        if repeat > 1:
+            # The reply does not wait for the repeats.
+            task = asyncio.create_task(
+                repeat_control(
+                    targets, command, repeat - 1, slot_size, self._log, self._control_observer, preview_bytes
+                )
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+        return {"ok": True, "sent": sent, "command": command, "repeat": repeat}
+
+    def request_stop(self) -> None:
+        """Shut the service down shortly, after the caller's reply has gone out."""
+        self._log.write({"event": "stop_requested"})
+        asyncio.get_running_loop().call_later(0.2, self._stop.set)
+
+
 async def handle_control_api(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
-    active_control_writers: dict[str, dict[asyncio.StreamWriter, str]],
-    log: EventLog,
-    control_observer: Scheme5ControlObserver,
-    slot_size: int,
-    preview_bytes: int,
+    control: ServerControl,
 ) -> None:
+    """JSON Lines entry for the SteamVR driver: one JSON line in, one JSON line out.
+
+    Kept to the actions the driver sends ("identify", "power_off"/"apf"); everything
+    else goes through the HTTP API.
+    """
     try:
         raw = await asyncio.wait_for(reader.readline(), timeout=3.0)
         try:
             request = json.loads(raw.decode("utf-8-sig").strip())
         except (UnicodeDecodeError, json.JSONDecodeError):
             request = {}
-
-        action = str(request.get("action", "")).strip().lower()
-        ip = str(request.get("ip", "")).strip()
-        if action not in ("power_off", "apf"):
-            response = {"ok": False, "error": "unsupported_action"}
-        else:
-            targets: list[tuple[str, str, asyncio.StreamWriter]] = []
-            if ip and ip.lower() != "all":
-                for target_writer, peer in active_control_writers.get(ip, {}).items():
-                    targets.append((ip, peer, target_writer))
-            else:
-                for target_ip in sorted(active_control_writers):
-                    for target_writer, peer in active_control_writers[target_ip].items():
-                        targets.append((target_ip, peer, target_writer))
-
-            if not targets:
-                response = {"ok": False, "error": "no_connected_target", "ip": ip}
-            else:
-                sent: list[str] = []
-                for target_ip, peer, target_writer in targets:
-                    await send_one_shot_control(
-                        target_writer,
-                        "APF",
-                        slot_size,
-                        log,
-                        control_observer,
-                        peer,
-                        preview_bytes,
-                    )
-                    if target_ip not in sent:
-                        sent.append(target_ip)
-                response = {"ok": True, "sent": sent}
-
+        if not isinstance(request, dict):
+            request = {}
+        response = await control.send_command(
+            str(request.get("action", "")),
+            ip=str(request.get("ip", "")).strip(),
+            serial=str(request.get("serial", "")).strip(),
+            options=request,
+        )
         writer.write((json.dumps(response, separators=(",", ":")) + "\n").encode("utf-8"))
         await writer.drain()
     finally:
@@ -1467,20 +1985,166 @@ async def handle_control_api(
         await writer.wait_closed()
 
 
+HTTP_MAX_BODY_BYTES = 4096
+HTTP_REASONS = {
+    200: "OK",
+    202: "Accepted",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    413: "Payload Too Large",
+}
+HTTP_ERROR_STATUS = {"unknown_serial": 404, "no_connected_target": 409, "bad_aht_values": 400}
+HTTP_ENDPOINTS = [
+    "GET /status",
+    "GET /devices",
+    "POST /trackers/{serial|ip|all}/power-off",
+    "POST /trackers/{serial|ip|all}/identify  (optional JSON body: {\"repeat\": 3})",
+    "POST /stop",
+]
+_IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
+async def route_http_request(
+    method: str, path: str, headers: dict[str, str], body: dict, control: ServerControl
+) -> tuple[int, dict[str, object]]:
+    parts = [part for part in path.split("/") if part]
+    if parts == []:
+        if method != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed", "allow": "GET"}
+        return 200, {"ok": True, "endpoints": HTTP_ENDPOINTS}
+    if parts in (["status"], ["devices"]):
+        if method != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed", "allow": "GET"}
+        if parts == ["status"]:
+            return 200, control.status()
+        return 200, {"ok": True, "devices": control.devices()}
+    if parts == ["stop"]:
+        if method != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed", "allow": "POST"}
+        control.request_stop()
+        return 202, {"ok": True, "stopping": True}
+    if len(parts) == 3 and parts[0] == "trackers" and parts[2] in ("power-off", "identify"):
+        if method != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed", "allow": "POST"}
+        target = urllib.parse.unquote(parts[1]).strip()
+        action = "power_off" if parts[2] == "power-off" else "identify"
+        if target.lower() == "all" or _IPV4.match(target):
+            result = await control.send_command(action, ip=target, options=body)
+        else:
+            result = await control.send_command(action, serial=target, options=body)
+        return (200 if result.get("ok") else HTTP_ERROR_STATUS.get(str(result.get("error")), 400)), result
+    return 404, {"ok": False, "error": "not_found", "endpoints": HTTP_ENDPOINTS}
+
+
+async def handle_http_api(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, control: ServerControl, api_key: str
+) -> None:
+    """HTTP entry for people, the GUI and the CLI: one request per connection, JSON replies.
+
+    Every request must carry "Authorization: Bearer <key>". Requests with an Origin header
+    (a web page in a browser; curl and PowerShell send none) are refused as well.
+    """
+    try:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+            return
+        lines = head.decode("latin-1").split("\r\n")
+        request_line = lines[0].split(" ")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if sep:
+                headers[name.strip().lower()] = value.strip()
+
+        status, reply = 400, {"ok": False, "error": "bad_request"}
+        extra_headers = ""
+        scheme, _, presented = headers.get("authorization", "").partition(" ")
+        if len(request_line) != 3:
+            pass
+        elif scheme.lower() != "bearer" or not hmac.compare_digest(
+            presented.strip().encode("utf-8"), api_key.encode("utf-8")
+        ):
+            status, reply = 401, {"ok": False, "error": "unauthorized"}
+            extra_headers = 'WWW-Authenticate: Bearer realm="utk"\r\n'
+        elif "origin" in headers:
+            status, reply = 403, {"ok": False, "error": "browser_requests_not_allowed"}
+        else:
+            body: dict = {}
+            try:
+                length = int(headers.get("content-length", "0") or "0")
+            except ValueError:
+                length = -1
+            if length < 0:
+                pass
+            elif length > HTTP_MAX_BODY_BYTES:
+                status, reply = 413, {"ok": False, "error": "body_too_large"}
+            else:
+                raw_body = await asyncio.wait_for(reader.readexactly(length), timeout=5.0) if length else b""
+                parsed: object = {}
+                if raw_body.strip():
+                    try:
+                        parsed = json.loads(raw_body.decode("utf-8-sig"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed = None
+                if isinstance(parsed, dict):
+                    body = parsed
+                    method = request_line[0].upper()
+                    path = urllib.parse.urlsplit(request_line[1]).path
+                    status, reply = await route_http_request(method, path, headers, body, control)
+                else:
+                    status, reply = 400, {"ok": False, "error": "body_must_be_a_json_object"}
+
+        payload = json.dumps(reply, separators=(",", ":")).encode("utf-8")
+        writer.write(
+            (
+                f"HTTP/1.1 {status} {HTTP_REASONS.get(status, 'Error')}\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                "Cache-Control: no-store\r\n"
+                f"{extra_headers}"
+                "Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            + payload
+        )
+        await writer.drain()
+    except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except (ConnectionError, OSError):
+            pass
+
+
+COMPACT_STATS_SECONDS = 5.0
+
+
 async def latency_stats_writer(
     log: EventLog,
     pose_forwarder: PoseForwarder,
     control_observer: Scheme5ControlObserver,
     interval_seconds: float,
+    stale_peer_seconds: float = 0,
 ) -> None:
     if interval_seconds <= 0:
         return
+    detailed = log.debug_enabled
+    if not detailed:
+        # The compact log only feeds the GUI device list and battery alert, which
+        # do not need per-second updates.
+        interval_seconds = max(interval_seconds, COMPACT_STATS_SECONDS)
     while True:
         await asyncio.sleep(interval_seconds)
         now_ns = time.monotonic_ns()
-        for snapshot in pose_forwarder.latency_snapshots(now_ns, interval_seconds):
+        for snapshot in pose_forwarder.latency_snapshots(now_ns, interval_seconds, stale_peer_seconds, detailed):
             log.write(snapshot)
-        for snapshot in control_observer.snapshots(now_ns):
+        for snapshot in control_observer.snapshots(now_ns, stale_peer_seconds, detailed):
             log.write(snapshot)
 
 
@@ -1524,15 +2188,9 @@ async def handle_client(
     log: EventLog,
     preview_bytes: int,
     full_payload_hex: bool,
-    idle_ping_seconds: float,
     ack_payloads: list[str],
     ack_on_connect: bool,
     ack_slot_size: int,
-    ready_payloads: list[str],
-    ready_after_valid_frames: int,
-    control_refresh_payloads: list[str],
-    control_refresh_seconds: float,
-    control_refresh_start_delay_seconds: float,
     pose_forwarder: PoseForwarder,
     control_observer: Scheme5ControlObserver,
     active_control_writers: dict[str, dict[asyncio.StreamWriter, str]],
@@ -1552,64 +2210,53 @@ async def handle_client(
     log.write({"event": "connect", "peer": peer, "port": port})
     if port == 9005:
         active_control_writers.setdefault(remote[0], {})[writer] = peer
-    pinger = asyncio.create_task(idle_writer(writer, idle_ping_seconds, log, peer, port))
-    refresher = asyncio.create_task(
-        control_refresh_writer(
-            writer,
-            control_refresh_seconds,
-            control_refresh_start_delay_seconds,
-            control_refresh_payloads,
-            ack_slot_size,
-            log,
-            control_observer,
-            peer,
-            port,
-            preview_bytes,
-        )
-    )
     total = 0
     ack_sent = False
-    ready_sent = False
-    valid_pose_frames = 0
     pose_stream_buffer = bytearray()
     identity_buffer = bytearray()
     if port == 9005:
-        pose_forwarder._serials.pop(remote[0], None)
+        pose_forwarder.forget_identity(remote[0])
+
+    async def send_acks(event_name: str) -> None:
+        # "{unix}" is the current time, filled in when the ACK is sent.
+        unix_now = str(int(time.time()))
+        for template in ack_payloads:
+            payload = template.replace("{unix}", unix_now)
+            frame = build_slot(payload, ack_slot_size)
+            writer.write(frame)
+            await writer.drain()
+            control_observer.observe_control_command(peer, payload, event_name, time.monotonic_ns())
+            log.write(
+                {
+                    "event": event_name,
+                    "peer": peer,
+                    "port": port,
+                    "payload": payload,
+                    "bytes": len(frame),
+                    "preview_hex": frame[:preview_bytes].hex(" "),
+                }
+            )
 
     try:
         if port == 9005 and ack_payloads and ack_on_connect:
-            for payload in ack_payloads:
-                frame = build_slot(payload, ack_slot_size)
-                writer.write(frame)
-                await writer.drain()
-                control_observer.observe_control_command(peer, payload, "send_ack_connect", time.monotonic_ns())
-                log.write(
-                    {
-                        "event": "send_ack_connect",
-                        "peer": peer,
-                        "port": port,
-                        "payload": payload,
-                        "bytes": len(frame),
-                        "preview_hex": frame[:preview_bytes].hex(" "),
-                    }
-                )
+            await send_acks("send_ack_connect")
             ack_sent = True
         while True:
             data = await reader.read(4096)
             if not data:
                 break
             total += len(data)
-            event: dict[str, object] = {
-                "event": "recv",
-                "peer": peer,
-                "port": port,
-                "bytes": len(data),
-                "total_bytes": total,
-                "preview_hex": data[:preview_bytes].hex(" "),
-            }
-            if full_payload_hex:
-                event["payload_hex"] = data.hex(" ")
             if log_recv_events:
+                event: dict[str, object] = {
+                    "event": "recv",
+                    "peer": peer,
+                    "port": port,
+                    "bytes": len(data),
+                    "total_bytes": total,
+                    "preview_hex": data[:preview_bytes].hex(" "),
+                }
+                if full_payload_hex:
+                    event["payload_hex"] = data.hex(" ")
                 log.write(event)
             recv_time_ns = time.monotonic_ns()
             control_observer.observe_tcp_recv(peer, port, data, recv_time_ns)
@@ -1618,45 +2265,8 @@ async def handle_client(
                 pose_stats = pose_forwarder.forward_recv(recv_time_ns, peer, data, pose_stream_buffer)
                 pose_forwarder.observe_recv_stats(peer, recv_time_ns, pose_stats)
                 control_observer.observe_pose_stats(peer, pose_stats, None, recv_time_ns)
-                valid_pose_frames += int(pose_stats["valid_frames"])
-                if (
-                    ready_payloads
-                    and not ready_sent
-                    and valid_pose_frames >= ready_after_valid_frames
-                ):
-                    for payload in ready_payloads:
-                        frame = build_slot(payload, ack_slot_size)
-                        writer.write(frame)
-                        await writer.drain()
-                        control_observer.observe_control_command(peer, payload, "send_ready", time.monotonic_ns())
-                        log.write(
-                            {
-                                "event": "send_ready_payload",
-                                "peer": peer,
-                                "port": port,
-                                "payload": payload,
-                                "valid_pose_frames": valid_pose_frames,
-                                "bytes": len(frame),
-                                "preview_hex": frame[:preview_bytes].hex(" "),
-                            }
-                        )
-                    ready_sent = True
             if port == 9005 and ack_payloads and not ack_sent:
-                for payload in ack_payloads:
-                    frame = build_slot(payload, ack_slot_size)
-                    writer.write(frame)
-                    await writer.drain()
-                    control_observer.observe_control_command(peer, payload, "send_ack", time.monotonic_ns())
-                    log.write(
-                        {
-                            "event": "send_ack",
-                            "peer": peer,
-                            "port": port,
-                            "payload": payload,
-                            "bytes": len(frame),
-                            "preview_hex": frame[:preview_bytes].hex(" "),
-                        }
-                    )
+                await send_acks("send_ack")
                 ack_sent = True
     except ConnectionResetError:
         log.write({"event": "reset", "peer": peer, "port": port, "total_bytes": total})
@@ -1668,36 +2278,128 @@ async def handle_client(
                 entries.pop(writer, None)
                 if not entries:
                     active_control_writers.pop(remote[0], None)
-        pinger.cancel()
-        refresher.cancel()
         writer.close()
-        await writer.wait_closed()
+        try:
+            await writer.wait_closed()
+        except (ConnectionError, OSError):
+            pass
         log.write({"event": "disconnect", "peer": peer, "port": port, "total_bytes": total})
+
+
+def is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def url_host(host: str) -> str:
+    """Address a client should use for a service bound to host."""
+    if host in ("0.0.0.0", ""):
+        return "127.0.0.1"
+    if host == "::":
+        return "[::1]"
+    return f"[{host}]" if ":" in host else host
 
 
 async def main_async() -> int:
     args = parse_args()
-    log = EventLog(args.out, args.console_recv_limit, flush_each_write=not args.realtime)
+    if args.print_config:
+        print(json.dumps(args.settings, indent=2, ensure_ascii=False))
+        return 0
+    if args.print_defaults:
+        print(json.dumps(default_settings(), indent=2, ensure_ascii=False))
+        return 0
+    if args.write_defaults:
+        write_json_file(DEFAULTS_FILE, default_settings())
+        print(f"wrote {DEFAULTS_FILE}")
+        return 0
+    run_logs = start_run(args.log_dir.resolve(), args.log_keep_runs)
+    if args.out is None:
+        args.out = run_logs.event_log
+    # Console output files exist only in the background; a console run prints instead.
+    args.stdout_log = run_logs.stdout if args.background else None
+    args.stderr_log = run_logs.stderr if args.background else None
+    log = EventLog(
+        args.out,
+        args.console_recv_limit,
+        flush_each_write=not args.realtime,
+        debug=args.debug_log,
+        console_echo=args.console_echo,
+        max_bytes=int(max(0.0, args.log_max_mb) * 1024 * 1024),
+    )
+    # Per-recv events are the bulk of a capture: debug only, and never in realtime mode.
+    log_recv_events = args.debug_log and not args.realtime
+    log.write(
+        {
+            "event": "config",
+            "config_file": str(args.config) if args.config else None,
+            "settings": args.settings,
+        }
+    )
+    if run_logs.removed:
+        log.write({"event": "log_cleanup", "removed_files": run_logs.removed, "keep_runs": args.log_keep_runs})
+    api_key = ""
+    if args.http_api_port > 0:
+        api_key, key_source = resolve_http_api_key(args)
+        log.write(
+            {
+                "event": "http_api_key",
+                "source": key_source,
+                "file": None if key_source == "config" else str(args.http_api_key_file),
+            }
+        )
+    if args.control_api_port > 0 and not is_loopback(args.control_api_bind):
+        log.write(
+            {
+                "event": "warning",
+                "message": "the JSON Lines API has no authentication and is reachable from the network",
+                "control_api_bind": args.control_api_bind,
+            }
+        )
+    args.steamvr_driver = None
+    if args.pose_forward_serial_route == "auto":
+        try:
+            driver = setup_driver(
+                package=args.steamvr_driver_package,
+                source_settings=DRIVER_DIR / "resources" / "settings" / "default.vrsettings",
+                legacy_packages=[DRIVER_DIR / "build_verify" / "utk_wifi_tracker"],  # where older versions kept it
+                start_port=args.steamvr_udp_start_port,
+                control_api_port=args.control_api_port,
+                control_api_reachable=is_loopback(args.control_api_bind) or args.control_api_bind in ("0.0.0.0", "::", ""),
+                debug_log=args.debug_log,
+            )
+        except OSError as exc:
+            print(f"utk_keepalive_server: SteamVR driver setup failed: {exc}", file=sys.stderr, flush=True)
+            log.close()
+            return 2
+        args.pose_forward_serial_route = ("127.0.0.1", driver.udp_port)
+        args.steamvr_driver = driver.as_json()
+        log.write({"event": "steamvr_driver", **args.steamvr_driver})
+        for message in driver.warnings:
+            log.write({"event": "warning", "message": message})
     control_observer = Scheme5ControlObserver()
     active_control_writers: dict[str, dict[asyncio.StreamWriter, str]] = {}
     pose_forwarder = PoseForwarder(
-        args.pose_forward_udp,
+        args.pose_forward_serial_route,
         args.pose_forward_include_zero,
-        args.pose_forward_peer_ip,
-        args.pose_forward_map,
-        args.pose_forward_auto_map,
-        args.forward_burst_mode,
-        args.minimal_pose_json,
-        args.paced_max_delay_ms,
-        args.paced_target_hz,
-        args.paced_backlog_collapse_ms,
-        args.pose_forward_format,
-        args.binding_file,
-        args.binding_slot_count,
+        peer_ip=args.pose_forward_peer_ip,
+        burst_mode=args.forward_burst_mode,
+        minimal_payload=args.minimal_pose_json,
+        paced_max_delay_ms=args.paced_max_delay_ms,
+        paced_target_hz=args.paced_target_hz,
+        paced_backlog_collapse_ms=args.paced_backlog_collapse_ms,
+        forward_format=args.pose_forward_format,
     )
     stop = asyncio.Event()
     latency_task = asyncio.create_task(
-        latency_stats_writer(log, pose_forwarder, control_observer, args.latency_stats_seconds)
+        latency_stats_writer(
+            log,
+            pose_forwarder,
+            control_observer,
+            args.latency_stats_seconds,
+            args.stale_peer_seconds,
+        )
     )
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1705,37 +2407,17 @@ async def main_async() -> int:
 
     servers: list[asyncio.Server] = []
     udp_transport: asyncio.DatagramTransport | None = None
+    runtime_written = False
     try:
-        ack_payloads = [item.strip() for item in args.ack_payloads.split(",") if item.strip()]
-        ready_payloads = [item.strip() for item in args.ready_payloads.split(",") if item.strip()]
-        control_refresh_payloads = [
-            item.strip() for item in args.control_refresh_payloads.split(",") if item.strip()
-        ]
+        ack_payloads = [item for item in args.ack_payloads.split(",") if item]
         if pose_forwarder.enabled:
-            target_text = ""
-            if args.pose_forward_udp:
-                target_text = f"{args.pose_forward_udp[0]}:{args.pose_forward_udp[1]}"
+            route = args.pose_forward_serial_route
             log.write(
                 {
                     "event": "pose_forward_start",
-                    "target": target_text,
-                    "include_zero": args.pose_forward_include_zero,
-                    "peer_ip": args.pose_forward_peer_ip,
-                    "peer_map": {key: f"{value[0]}:{value[1]}" for key, value in args.pose_forward_map.items()},
-                    "auto_map_start": (
-                        f"{args.pose_forward_auto_map[0]}:{args.pose_forward_auto_map[1]}"
-                        if args.pose_forward_auto_map
-                        else ""
-                    ),
-                    "realtime": args.realtime,
-                    "forward_burst_mode": args.forward_burst_mode,
-                    "minimal_pose_json": args.minimal_pose_json,
-                    "pose_forward_format": args.pose_forward_format,
-                    "paced_max_delay_ms": args.paced_max_delay_ms,
-                    "paced_target_hz": args.paced_target_hz,
-                    "paced_backlog_collapse_ms": args.paced_backlog_collapse_ms,
-                    "latency_stats_seconds": args.latency_stats_seconds,
-                    "udp_pose_port": args.udp_pose_port,
+                    "serial_route": f"{route[0]}:{route[1]}",
+                    "format": args.pose_forward_format,
+                    "burst_mode": args.forward_burst_mode,
                 }
             )
         if args.udp_pose_port > 0:
@@ -1746,7 +2428,7 @@ async def main_async() -> int:
                     pose_forwarder,
                     control_observer,
                     args.preview_bytes,
-                    not args.realtime,
+                    log_recv_events,
                 ),
                 local_addr=(args.bind, args.udp_pose_port),
                 family=socket.AF_INET,
@@ -1760,50 +2442,82 @@ async def main_async() -> int:
                     log,
                     args.preview_bytes,
                     args.full_payload_hex,
-                    args.idle_ping_seconds,
                     ack_payloads,
                     args.ack_on_connect,
                     args.ack_slot_size,
-                        ready_payloads,
-                        args.ready_after_valid_frames,
-                        control_refresh_payloads,
-                        args.control_refresh_seconds,
-                        args.control_refresh_start_delay_seconds,
-                        pose_forwarder,
-                        control_observer,
-                        active_control_writers,
-                        not args.realtime,
-                    ),
+                    pose_forwarder,
+                    control_observer,
+                    active_control_writers,
+                    log_recv_events,
+                ),
                 args.bind,
                 port,
             )
             servers.append(server)
             log.write({"event": "listen", "bind": args.bind, "port": port})
 
+        control = ServerControl(args, log, control_observer, pose_forwarder, active_control_writers, stop)
+        runtime: dict[str, object] = {
+            "pid": os.getpid(),
+            "started_at": control.started_at_text,
+            "config_file": str(args.config.resolve()) if args.config else None,
+            "log": str(args.out.resolve()),
+            "stdout_log": str(args.stdout_log) if args.stdout_log else None,
+            "stderr_log": str(args.stderr_log) if args.stderr_log else None,
+            "control_api": None,
+            "http_api_url": None,
+            "http_api_key_file": None,
+            # What the start did to the SteamVR driver (auto route only).
+            "steamvr_driver": args.steamvr_driver,
+        }
         if args.control_api_port > 0:
             control_server = await asyncio.start_server(
-                lambda r, w: handle_control_api(
-                    r,
-                    w,
-                    active_control_writers,
-                    log,
-                    control_observer,
-                    args.ack_slot_size,
-                    args.preview_bytes,
-                ),
-                "127.0.0.1",
-                args.control_api_port,
+                lambda r, w: handle_control_api(r, w, control), args.control_api_bind, args.control_api_port
             )
             servers.append(control_server)
-            log.write({"event": "control_api_listen", "bind": "127.0.0.1", "port": args.control_api_port})
+            runtime["control_api"] = f"{url_host(args.control_api_bind)}:{args.control_api_port}"
+            log.write({"event": "control_api_listen", "bind": args.control_api_bind, "port": args.control_api_port})
+        if args.http_api_port > 0:
+            http_server = await asyncio.start_server(
+                lambda r, w: handle_http_api(r, w, control, api_key), args.http_api_bind, args.http_api_port
+            )
+            servers.append(http_server)
+            runtime["http_api_url"] = f"http://{url_host(args.http_api_bind)}:{args.http_api_port}"
+            if not args.http_api_key:
+                runtime["http_api_key_file"] = str(args.http_api_key_file.resolve())
+            log.write({"event": "http_api_listen", "bind": args.http_api_bind, "port": args.http_api_port})
+        if args.background:
+            # Started fine: from here on the console output is ours to keep. Anything earlier (a bad
+            # config, a busy port) went to whatever the launcher captured.
+            redirect_console(run_logs.stdout, run_logs.stderr)
+        try:
+            write_json_file(args.runtime_file, runtime)
+            runtime_written = True
+        except OSError as exc:
+            log.write({"event": "warning", "message": f"cannot write runtime file: {exc}"})
 
         await stop.wait()
     finally:
+        if runtime_written:
+            try:
+                # Only remove it while it still describes this process.
+                if json.loads(args.runtime_file.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                    args.runtime_file.unlink()
+            except (OSError, ValueError):
+                pass
         if udp_transport is not None:
             udp_transport.close()
         for server in servers:
             server.close()
-            await server.wait_closed()
+        # Since Python 3.12 wait_closed() also waits for open connections, and trackers
+        # never hang up on their own: close them, and do not wait forever for the rest.
+        for writers in active_control_writers.values():
+            for client_writer in list(writers):
+                client_writer.close()
+        try:
+            await asyncio.wait_for(asyncio.gather(*(server.wait_closed() for server in servers)), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
         if pose_forwarder.enabled:
             log.write(
                 {
@@ -1811,6 +2525,7 @@ async def main_async() -> int:
                     "forwarded": pose_forwarder.forwarded,
                     "skipped_zero": pose_forwarder.skipped_zero,
                     "skipped_burst": pose_forwarder.skipped_burst,
+                    "battery_sent": pose_forwarder.battery_sent,
                 }
             )
         latency_task.cancel()
@@ -1827,7 +2542,7 @@ def main() -> int:
     try:
         return asyncio.run(main_async())
     except OSError as exc:
-        print(f"listen failed: {exc}", flush=True)
+        print(f"listen failed: {exc}", file=sys.stderr, flush=True)
         return 2
 
 

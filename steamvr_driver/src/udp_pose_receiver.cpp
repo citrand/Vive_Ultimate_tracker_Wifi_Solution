@@ -55,15 +55,52 @@ bool ReadPod( const char *data, size_t size, size_t *offset, T *value )
 }
 }
 
+UtkWifiPose TrackerChannel::Latest() const
+{
+	std::lock_guard<std::mutex> lock( mutex_ );
+	return latest_;
+}
+
+uint64_t TrackerChannel::ReceivedCount() const
+{
+	return received_count_.load();
+}
+
+int TrackerChannel::BatteryPercent() const
+{
+	return battery_percent_.load();
+}
+
+bool TrackerChannel::BatteryCharging() const
+{
+	return battery_charging_.load();
+}
+
+uint64_t TrackerChannel::StorePose( const UtkWifiPose &pose )
+{
+	{
+		std::lock_guard<std::mutex> lock( mutex_ );
+		latest_ = pose;
+	}
+	return received_count_.fetch_add( 1 ) + 1;
+}
+
+void TrackerChannel::StoreBattery( int percent, bool charging )
+{
+	battery_percent_.store( percent );
+	battery_charging_.store( charging );
+}
+
 UdpPoseReceiver::~UdpPoseReceiver()
 {
 	Stop();
 }
 
-bool UdpPoseReceiver::Start( const std::string &bind_host, uint16_t port )
+bool UdpPoseReceiver::Start( const std::string &bind_host, uint16_t port, size_t max_trackers )
 {
 	if ( running_.exchange( true ) )
 		return true;
+	max_trackers_ = max_trackers < 1 ? 1 : max_trackers;
 
 #ifdef _WIN32
 	WSADATA wsa_data{};
@@ -91,20 +128,48 @@ void UdpPoseReceiver::Stop()
 #endif
 }
 
-UtkWifiPose UdpPoseReceiver::Latest() const
-{
-	std::lock_guard<std::mutex> lock( mutex_ );
-	return latest_;
-}
-
 bool UdpPoseReceiver::IsRunning() const
 {
 	return running_;
 }
 
-uint64_t UdpPoseReceiver::ReceivedCount() const
+std::vector<std::shared_ptr<TrackerChannel>> UdpPoseReceiver::TakeNewChannels()
 {
-	return received_count_.load();
+	std::lock_guard<std::mutex> lock( channels_mutex_ );
+	std::vector<std::shared_ptr<TrackerChannel>> result;
+	result.swap( new_channels_ );
+	return result;
+}
+
+std::shared_ptr<TrackerChannel> UdpPoseReceiver::FindChannel( const std::string &serial, bool create )
+{
+	std::lock_guard<std::mutex> lock( channels_mutex_ );
+	const auto found = channels_.find( serial );
+	if ( found != channels_.end() )
+		return found->second;
+	if ( !create )
+		return nullptr;
+	if ( channels_.size() >= max_trackers_ )
+	{
+		if ( !logged_tracker_limit_ )
+		{
+			DriverLog( "ignoring tracker %s: limit of %u trackers reached",
+				serial.c_str(), static_cast<unsigned>( max_trackers_ ) );
+			logged_tracker_limit_ = true;
+		}
+		return nullptr;
+	}
+	auto channel = std::make_shared<TrackerChannel>( serial );
+	const auto early = early_battery_.find( serial );
+	if ( early != early_battery_.end() )
+	{
+		channel->StoreBattery( early->second.first, early->second.second );
+		early_battery_.erase( early );
+	}
+	channels_.emplace( serial, channel );
+	new_channels_.push_back( channel );
+	DriverLog( "first pose from tracker %s", serial.c_str() );
+	return channel;
 }
 
 void UdpPoseReceiver::ThreadMain( std::string bind_host, uint16_t port )
@@ -112,7 +177,7 @@ void UdpPoseReceiver::ThreadMain( std::string bind_host, uint16_t port )
 	SocketHandle socket_handle = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
 	if ( socket_handle == kInvalidSocket )
 	{
-		DriverLog( "utk_wifi_tracker: UDP socket create failed" );
+		DriverLog( "UDP socket create failed" );
 		return;
 	}
 
@@ -124,7 +189,7 @@ void UdpPoseReceiver::ThreadMain( std::string bind_host, uint16_t port )
 
 	if ( bind( socket_handle, reinterpret_cast<sockaddr *>( &addr ), sizeof( addr ) ) != 0 )
 	{
-		DriverLog( "utk_wifi_tracker: UDP bind failed on %s:%u", bind_host.c_str(), static_cast<unsigned>( port ) );
+		DriverLog( "UDP bind failed on %s:%u", bind_host.c_str(), static_cast<unsigned>( port ) );
 		CloseSocket( socket_handle );
 		return;
 	}
@@ -138,7 +203,8 @@ void UdpPoseReceiver::ThreadMain( std::string bind_host, uint16_t port )
 	setsockopt( socket_handle, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof( timeout ) );
 #endif
 
-	DriverLog( "utk_wifi_tracker: listening for UDP pose on %s:%u", bind_host.c_str(), static_cast<unsigned>( port ) );
+	DriverLog( "listening for UDP poses on %s:%u (all trackers, routed by serial)",
+		bind_host.c_str(), static_cast<unsigned>( port ) );
 
 	while ( running_ )
 	{
@@ -153,37 +219,113 @@ void UdpPoseReceiver::ThreadMain( std::string bind_host, uint16_t port )
 #endif
 		if ( bytes <= 0 )
 			continue;
-
-		const auto received_at = std::chrono::steady_clock::now();
-		UtkWifiPose pose;
-		if ( !ParsePosePacket( buffer, static_cast<size_t>( bytes ), &pose ) )
-			continue;
-
-		pose.received_at = received_at;
-		if ( pose.pc_estimated_pose_time_ns != 0 && pose.source_time_ns != 0 )
-		{
-			const int64_t offset_ns = static_cast<int64_t>( pose.pc_estimated_pose_time_ns - pose.source_time_ns );
-			pose.estimated_pose_at = received_at + std::chrono::nanoseconds( offset_ns );
-		}
-		const uint64_t count = received_count_.fetch_add( 1 ) + 1;
-		{
-			std::lock_guard<std::mutex> lock( mutex_ );
-			latest_ = pose;
-		}
-		if ( count == 1 || count % 300 == 0 )
-		{
-			DriverLog(
-				"utk_wifi_tracker: UDP pose #%llu seq=%u status=%d xyz=(%.3f, %.3f, %.3f)",
-				static_cast<unsigned long long>( count ),
-				static_cast<unsigned>( pose.seq ),
-				pose.pose_status,
-				pose.x,
-				pose.y,
-				pose.z );
-		}
+		HandlePacket( buffer, static_cast<size_t>( bytes ) );
 	}
 
 	CloseSocket( socket_handle );
+}
+
+void UdpPoseReceiver::HandlePacket( const char *data, size_t size )
+{
+	// "UTKS" envelope: magic[4], version u8, serial length u8, ASCII serial, inner packet (UTKP / UTKB / JSON pose).
+	if ( size < 6 || std::memcmp( data, "UTKS", 4 ) != 0 )
+	{
+		if ( !logged_unwrapped_packet_ )
+		{
+			DriverLog( "ignoring UDP packet without a tracker serial; the keepalive server is older than this driver, update and restart it" );
+			logged_unwrapped_packet_ = true;
+		}
+		return;
+	}
+	const uint8_t version = static_cast<uint8_t>( data[4] );
+	const size_t length = static_cast<uint8_t>( data[5] );
+	if ( version != kSerialEnvelopeVersion )
+	{
+		if ( !logged_unknown_envelope_version_ )
+		{
+			DriverLog( "ignoring UTKS packets of version %u (driver understands %u); the driver is older than the keepalive server, update it",
+				static_cast<unsigned>( version ), static_cast<unsigned>( kSerialEnvelopeVersion ) );
+			logged_unknown_envelope_version_ = true;
+		}
+		return;
+	}
+	if ( length == 0 || length > 64 || size < 6 + length )
+		return;
+	const std::string serial( data + 6, length );
+	// SteamVR uses the serial as a device key and in file names: keep it to safe characters.
+	const bool safe = std::all_of( serial.begin(), serial.end(), []( char c ) {
+		return std::isalnum( static_cast<unsigned char>( c ) ) || c == '-' || c == '_';
+	} );
+	if ( !safe )
+		return;
+	const char *inner = data + 6 + length;
+	const size_t inner_size = size - 6 - length;
+
+	int percent = 0;
+	bool charging = false;
+	if ( inner_size >= 4 && std::memcmp( inner, "UTKB", 4 ) == 0 )
+	{
+		if ( ParseBatteryPacket( inner, inner_size, &percent, &charging ) )
+			StoreBattery( serial, percent, charging );
+		return;
+	}
+
+	const auto received_at = std::chrono::steady_clock::now();
+	UtkWifiPose pose;
+	if ( !ParsePosePacket( inner, inner_size, &pose ) )
+		return;
+	auto channel = FindChannel( serial, true );
+	if ( !channel )
+		return;
+
+	pose.received_at = received_at;
+	if ( pose.pc_estimated_pose_time_ns != 0 && pose.source_time_ns != 0 )
+	{
+		const int64_t offset_ns = static_cast<int64_t>( pose.pc_estimated_pose_time_ns - pose.source_time_ns );
+		pose.estimated_pose_at = received_at + std::chrono::nanoseconds( offset_ns );
+	}
+	const uint64_t count = channel->StorePose( pose );
+	if ( count == 1 || ( count % 300 == 0 && IsDriverDebugLogEnabled() ) )
+	{
+		DriverLog(
+			"%s UDP pose #%llu seq=%u status=%d xyz=(%.3f, %.3f, %.3f)",
+			serial.c_str(),
+			static_cast<unsigned long long>( count ),
+			static_cast<unsigned>( pose.seq ),
+			pose.pose_status,
+			pose.x,
+			pose.y,
+			pose.z );
+	}
+}
+
+void UdpPoseReceiver::StoreBattery( const std::string &serial, int percent, bool charging )
+{
+	std::lock_guard<std::mutex> lock( channels_mutex_ );
+	const auto found = channels_.find( serial );
+	if ( found != channels_.end() )
+	{
+		found->second->StoreBattery( percent, charging );
+		return;
+	}
+	// Kept until the tracker's first pose creates its channel (bounded, serials are short).
+	if ( early_battery_.size() < 64 || early_battery_.count( serial ) )
+		early_battery_[serial] = { percent, charging };
+}
+
+bool UdpPoseReceiver::ParseBatteryPacket( const char *data, size_t size, int *percent, bool *charging )
+{
+	// "UTKB" v1: magic[4], version u8, percent u8 (0-100), flags u8 (bit0 = charging), reserved u8.
+	if ( !data || size < 7 || std::memcmp( data, "UTKB", 4 ) != 0 )
+		return false;
+	const uint8_t version = static_cast<uint8_t>( data[4] );
+	const uint8_t value = static_cast<uint8_t>( data[5] );
+	const uint8_t flags = static_cast<uint8_t>( data[6] );
+	if ( version != 1 || value > 100 )
+		return false;
+	*percent = value;
+	*charging = ( flags & 0x01 ) != 0;
+	return true;
 }
 
 bool UdpPoseReceiver::ParsePosePacket( const char *data, size_t size, UtkWifiPose *pose )

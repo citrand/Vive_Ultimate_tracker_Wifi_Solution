@@ -166,7 +166,7 @@ Default chain:
 UTK compact UDP 0x25
   -> PC UDP 9005
   -> Python keepalive / pose bridge
-  -> binary UTKP 127.0.0.1:5557+
+  -> binary UTKP + tracker serial (UTKS) 127.0.0.1:5557
   -> SteamVR OpenVR driver
   -> SteamVR Tracker
 ```
@@ -197,14 +197,14 @@ Runtime logs are written by default to:
 
 ```text
 logs\
-backups\
+configs\
 ```
 
 If you need to report an issue, provide these files first:
 
 ```text
-backups\utk_wifi_only_app\*.stdout.log
-backups\utk_wifi_only_app\*.stderr.log
+logs\keepalive_*.stdout.log
+logs\keepalive_*.stderr.log
 logs\utk_keepalive_*.ndjson
 SteamVR vrserver.txt
 ```

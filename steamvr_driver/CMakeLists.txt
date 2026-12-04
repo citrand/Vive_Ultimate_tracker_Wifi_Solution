@@ -14,10 +14,17 @@ add_library(${DRIVER_BINARY_NAME} SHARED
     src/udp_pose_receiver.cpp
     src/udp_pose_receiver.h
     src/driverlog.cpp
+    src/control_requester.cpp
+    src/control_requester.h
     src/driverlog.h
 )
 
 target_compile_features(${DRIVER_BINARY_NAME} PRIVATE cxx_std_17)
+
+# Source id of this build (see driver_source_id.ps1); the app compares it to decide
+# whether the installed driver is out of date.
+set(UTK_DRIVER_BUILD_ID "dev" CACHE STRING "Driver source id baked into the DLL")
+target_compile_definitions(${DRIVER_BINARY_NAME} PRIVATE UTK_DRIVER_BUILD_ID="${UTK_DRIVER_BUILD_ID}")
 target_include_directories(${DRIVER_BINARY_NAME} PRIVATE
     "${OPENVR_ROOT}/headers"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

@@ -1,0 +1,69 @@
+#!/bin/sh
+# Stops a commit when a generated file no longer matches its sources:
+#  - server/server.defaults.json and the defaults in server/utk_keepalive_server.py
+#    Fix: python server/utk_keepalive_server.py --write-defaults
+#  - the bundled SteamVR driver (steamvr_driver/prebuilt) and the driver sources
+#    Fix: powershell -File steamvr_driver/build_driver.ps1 -UpdatePrebuilt
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+
+staged=$(git diff --cached --name-only)
+root=$(git rev-parse --show-toplevel)
+failed=0
+
+check_server_defaults() {
+    py=""
+    bundled="$USERPROFILE/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe"
+    if [ -n "$USERPROFILE" ] && [ -f "$bundled" ]; then
+        py="$bundled"
+    else
+        for candidate in python3 python; do
+            if "$candidate" -c "import sys; sys.exit(sys.version_info < (3, 9))" >/dev/null 2>&1; then
+                py="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$py" ]; then
+        echo "pre-commit: Python not found, skipped the server.defaults.json check." >&2
+        return 0
+    fi
+    "$py" -I -c '
+import json, sys
+sys.path.insert(0, sys.argv[1] + "/server")
+import utk_keepalive_server as server
+try:
+    with open(server.DEFAULTS_FILE, encoding="utf-8-sig") as handle:
+        committed = json.load(handle)
+except (OSError, ValueError):
+    committed = None
+if committed != server.default_settings():
+    print("pre-commit: server/server.defaults.json does not match the defaults in utk_keepalive_server.py.", file=sys.stderr)
+    print("Run: python server/utk_keepalive_server.py --write-defaults, then add the file and commit again.", file=sys.stderr)
+    sys.exit(1)
+' "$root"
+}
+
+check_bundled_driver() {
+    if ! command -v powershell.exe >/dev/null 2>&1; then
+        echo "pre-commit: powershell.exe not found, skipped the bundled driver check." >&2
+        return 0
+    fi
+    source_id=$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root/steamvr_driver/driver_source_id.ps1" -DriverDir "$root/steamvr_driver" | tr -d '\r\n')
+    bundled_id=$(tr -d '\r\n' < "$root/steamvr_driver/prebuilt/driver_build_id.txt" 2>/dev/null)
+    if [ -z "$source_id" ] || [ "$source_id" != "$bundled_id" ]; then
+        echo "pre-commit: the bundled SteamVR driver (steamvr_driver/prebuilt, build ${bundled_id:-unknown}) was not built from the driver sources (${source_id:-unknown})." >&2
+        echo "Run: powershell -File steamvr_driver/build_driver.ps1 -UpdatePrebuilt, then add steamvr_driver/prebuilt and commit again." >&2
+        return 1
+    fi
+}
+
+case "$staged" in
+    *server/utk_keepalive_server.py*|*server/server.defaults.json*)
+        check_server_defaults || failed=1 ;;
+esac
+case "$staged" in
+    *steamvr_driver/src/*|*steamvr_driver/resources/*|*steamvr_driver/CMakeLists.txt*|*steamvr_driver/driver.vrdrivermanifest*|*steamvr_driver/prebuilt/*|*steamvr_driver/driver_source_id.ps1*)
+        check_bundled_driver || failed=1 ;;
+esac
+exit $failed

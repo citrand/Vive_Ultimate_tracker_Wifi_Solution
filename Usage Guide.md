@@ -53,8 +53,11 @@ IP.
 
 `Start Service`
 
-Starts the keepalive / pose bridge, automatically registers the SteamVR OpenVR
-driver, and prepares to receive UTK WiFi-only pose data.
+Installs the SteamVR OpenVR driver when it is missing or out of date, then starts
+the keepalive / pose bridge. When the service starts it picks the UDP port the
+SteamVR driver listens on, writes it into the driver's settings, and registers
+the driver with SteamVR. `Add firewall rule (UAC)` also allows the tracker
+ports in Windows Firewall (it asks for administrator rights).
 
 `Flash WiFi`
 
@@ -68,7 +71,7 @@ information.
 
 `Stop`
 
-Stops the PC-side test service.
+Stops the PC-side service.
 
 `Debug mode`
 
@@ -117,6 +120,36 @@ For daily use, you usually only need to:
 You only need to run `Flash WiFi` again when the WiFi name, WiFi password, PC
 IP changes, or after the device has been restored to official receiver mode.
 
+## Command Line
+
+`app\UTK-WiFiOnly-App.ps1 -Action <name>` does one thing per run (each run is
+logged to `logs\app\`). The `.cmd` files in `app\` chain the usual steps:
+
+```text
+start.cmd               BuildDriver -> StartService -> Status
+start_pose_forward.cmd  start.cmd with -DebugLog
+restart.cmd             StopService -> start.cmd
+stop.cmd, status.cmd, flash_wifi.cmd, restore_dongle.cmd
+devices.cmd             Devices
+tracker_info.cmd        TrackerInfo (the tracker on USB)
+poweroff_all.cmd        PowerOff -Target all
+firewall.cmd            Firewall (asks to run as Administrator)
+```
+
+Actions:
+
+```text
+StartService   start the service (it sets up and registers the SteamVR driver)
+StopService    stop the service
+BuildDriver    install the SteamVR driver when missing or out of date (-Force: always build)
+Firewall       allow the tracker ports in Windows Firewall (run as Administrator)
+Status, Devices, DevicesJson, DevicesTsv
+PowerOff, Identify          -Target <serial | IP | all>
+ApplyWifi                   -Ssid, -Password (left out: keep the tracker's saved one), -ServerIp
+RestoreDongle               -KeepWifiOnlyEndpoint keeps SSID/password for switching back
+TrackerInfo                 read-only state of the tracker on USB (ADB)
+```
+
 ## FAQ
 
 ### Do I need the official receiver?
@@ -158,6 +191,27 @@ Use `Dongle Mode` to switch back to official receiver mode, then update the map
 through VIVE Hub. After the map update is complete, use `Flash WiFi` again to
 write the device back to WiFi-only mode.
 
+## SteamVR Driver
+
+SteamVR loads the driver from `steamvr_driver\build\utk_wifi_tracker` (not in
+git). `BuildDriver` (run by `start.cmd` and `Start Service`) puts it there:
+
+- It copies the driver bundled in the repository (`steamvr_driver\prebuilt`)
+  when that one was built from the current driver sources. No build tools are
+  needed for this.
+- It builds the driver when the sources changed and this PC has Visual Studio
+  C++ (or CMake) and the OpenVR SDK in `external\openvr`. Without them it uses
+  the bundled driver and warns that the source changes are not in it.
+
+For developers: after changing the driver sources (`steamvr_driver\src`,
+`resources`, `CMakeLists.txt`, the manifest), update the bundled driver and
+commit `steamvr_driver\prebuilt` with the change. The pre-commit hook stops a
+commit when they do not match:
+
+```powershell
+powershell -File steamvr_driver\build_driver.ps1 -UpdatePrebuilt
+```
+
 ## Current Runtime Chain
 
 Default chain:
@@ -166,21 +220,75 @@ Default chain:
 UTK compact UDP 0x25
   -> PC UDP 9005
   -> Python keepalive / pose bridge
-  -> binary UTKP 127.0.0.1:5557+
+  -> binary UTKP + tracker serial (UTKS) 127.0.0.1:5557
   -> SteamVR OpenVR driver
   -> SteamVR Tracker
 ```
 
-Default strategy:
+The driver's UDP port is chosen by the service when it starts
+(`pose_forward_serial_route: "auto"`): the first free port from
+`steamvr_udp_start_port` (5557), or, while SteamVR is running, the port the
+running driver already uses. The service writes it into
+`steamvr_driver\build\utk_wifi_tracker\resources\settings\default.vrsettings`
+and registers that driver package with SteamVR. Setting
+`pose_forward_serial_route` to `HOST:PORT` instead leaves the driver alone.
+
+Service settings live in `configs\server.json` (created empty on first start;
+the app never edits it). Any setting left out uses the server default. Keys are
+the server option names; `python server\utk_keepalive_server.py --help` lists
+them, and `server\server.defaults.json` lists every setting with its default.
+Example:
+
+```json
+{
+  "http_api_bind": "127.0.0.1",
+  "http_api_port": 19006,
+  "paced_target_hz": 50
+}
+```
+
+Main defaults:
 
 ```text
-UdpPosePort:       9005
-AckOnConnect:      true
-ForwardBurstMode:  paced
-PacedTargetHz:     50
-PacedMaxDelayMs:   45
-PoseForwardFormat: binary
-ControlRefresh:    disabled
+udp_pose_port:       9005
+ack_on_connect:      true
+forward_burst_mode:  paced
+paced_target_hz:     50
+paced_max_delay_ms:  45
+pose_forward_format: binary
+control_api_bind:    127.0.0.1   (JSON Lines API for the SteamVR driver, port 19005)
+http_api_bind:       127.0.0.1   (HTTP API, port 19006)
+```
+
+## HTTP API
+
+The running service answers on `http://127.0.0.1:19006` (see `http_api_bind` /
+`http_api_port`). Every request needs the API key:
+
+```text
+Authorization: Bearer <key>
+```
+
+The key is `http_api_key` in the config, or else the contents of
+`configs\http_api_key.txt`, which is created with a random key on first start.
+The app and GUI find the address and key through `configs\server.runtime.json`,
+which the running service writes and removes when it exits.
+
+```powershell
+$key = (Get-Content configs\http_api_key.txt -Raw).Trim()
+curl.exe -H "Authorization: Bearer $key" http://127.0.0.1:19006/devices
+curl.exe -X POST -H "Authorization: Bearer $key" http://127.0.0.1:19006/trackers/all/identify
+```
+
+Endpoints: `GET /status`, `GET /devices`, `POST /trackers/{serial|ip|all}/power-off`,
+`POST /trackers/{serial|ip|all}/identify`, `POST /stop`.
+
+For developers: `server\server.defaults.json` is generated from the server code
+(`python server\utk_keepalive_server.py --write-defaults`). The pre-commit hook
+in `.githooks` stops a commit when it is out of date; enable it once per clone:
+
+```powershell
+git config core.hooksPath .githooks
 ```
 
 ## Space Calibration
@@ -193,21 +301,21 @@ You can use the open-source calibration project:
 
 ## Log Locations
 
-Runtime logs are written by default to:
-
-```text
-logs\
-backups\
-```
+The service writes its own logs to `logs\` (setting `log_dir`), one set per
+run. Starting it removes the logs of runs older than the last 10 (setting
+`log_keep_runs`; 0 keeps everything). The app and GUI keep their own
+operation logs in `logs\app\` (the last 50).
 
 If you need to report an issue, provide these files first:
 
 ```text
-backups\utk_wifi_only_app\*.stdout.log
-backups\utk_wifi_only_app\*.stderr.log
-logs\utk_keepalive_*.ndjson
+logs\app\app_*.log          (one per app/GUI operation: Start, Flash WiFi, Stop, ...)
+logs\utk_keepalive_*.ndjson (service events)
+logs\keepalive_*.stderr.log (service errors)
 SteamVR vrserver.txt
 ```
+
+If the service fails to start, the reason is in that start's `logs\app\app_*.log`.
 
 Before publicly posting logs, remove WiFi names, passwords, device serial
 numbers, personal paths, and public network information.

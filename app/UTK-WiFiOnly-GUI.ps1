@@ -84,6 +84,135 @@ Start-Sleep -Seconds 2
     ) | Out-Null
 }
 
+$guiRootDir = Split-Path -Parent $PSScriptRoot
+$guiSettingsPath = Join-Path $guiRootDir "configs\gui_settings.json"
+
+function Read-GuiSettings {
+    $settings = [ordered]@{
+        battery_alert_enabled = $true
+        battery_alert_threshold = 5
+        battery_alert_desktop = $true
+        battery_alert_xsoverlay = $false
+    }
+    if (Test-Path -LiteralPath $guiSettingsPath) {
+        try {
+            $saved = Get-Content -LiteralPath $guiSettingsPath -Raw | ConvertFrom-Json
+            foreach ($key in @($settings.Keys)) {
+                if ($saved.PSObject.Properties[$key]) {
+                    $settings[$key] = $saved.$key
+                }
+            }
+        } catch {
+            # A broken settings file falls back to the defaults.
+        }
+    }
+    return $settings
+}
+
+function Save-GuiSettings {
+    $settings = [ordered]@{
+        battery_alert_enabled = [bool]$batteryAlertCheck.Checked
+        battery_alert_threshold = [int]$batteryThresholdBox.Value
+        battery_alert_desktop = [bool]$batteryDesktopCheck.Checked
+        battery_alert_xsoverlay = [bool]$batteryXsoCheck.Checked
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $guiSettingsPath) | Out-Null
+    $settings | ConvertTo-Json | Set-Content -LiteralPath $guiSettingsPath -Encoding ASCII
+}
+
+function Get-TrackerBatteryLevels {
+    $fromApi = Get-TrackerDevicesFromApi
+    if ($null -ne $fromApi) {
+        foreach ($device in $fromApi) {
+            if ($null -ne $device.BatteryPercent) {
+                [pscustomobject]@{
+                    Name = if ($device.TrackerSN) { [string]$device.TrackerSN } else { [string]$device.IP }
+                    Percent = [int]$device.BatteryPercent
+                }
+            }
+        }
+        return
+    }
+    # No service answering: no battery levels.
+    return @()
+}
+
+function Send-XSOverlayNotification {
+    param([string]$Title, [string]$Message)
+    # XSOverlay notification API: one JSON datagram to UDP 42069 on this PC.
+    $payload = [ordered]@{
+        messageType = 1
+        index = 0
+        timeout = 6.0
+        height = 120.0
+        opacity = 1.0
+        volume = 0.7
+        audioPath = "default"
+        title = $Title
+        content = $Message
+        useBase64Icon = $false
+        icon = "warning"
+        sourceApp = "UTK WiFi Tracker"
+    } | ConvertTo-Json -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    $udp = New-Object System.Net.Sockets.UdpClient
+    try {
+        [void]$udp.Send($bytes, $bytes.Length, "127.0.0.1", 42069)
+    } finally {
+        $udp.Close()
+    }
+}
+
+function Send-BatteryAlert {
+    param([string]$Title, [string]$Message)
+    $sent = @()
+    if ($batteryDesktopCheck.Checked) {
+        $batteryNotifyIcon.Visible = $true
+        $batteryNotifyIcon.ShowBalloonTip(10000, $Title, $Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+        $sent += "desktop"
+    }
+    if ($batteryXsoCheck.Checked) {
+        try {
+            Send-XSOverlayNotification -Title $Title -Message $Message
+            $sent += "XSOverlay"
+        } catch {
+            $statusBox.Text = "XSOverlay notification failed: $($_.Exception.Message)"
+        }
+    }
+    return $sent
+}
+
+# Trackers already announced while at or below the threshold; cleared when they recover.
+$batteryAlerted = @{}
+
+function Invoke-BatteryAlertCheck {
+    if (-not $batteryAlertCheck.Checked) {
+        return
+    }
+    $threshold = [int]$batteryThresholdBox.Value
+    $newlyLow = @()
+    foreach ($tracker in @(Get-TrackerBatteryLevels)) {
+        if ($tracker.Percent -le 0) {
+            continue
+        }
+        if ($tracker.Percent -le $threshold) {
+            if (-not $batteryAlerted.ContainsKey($tracker.Name)) {
+                $batteryAlerted[$tracker.Name] = $true
+                $newlyLow += $tracker
+            }
+        } else {
+            $batteryAlerted.Remove($tracker.Name)
+        }
+    }
+    # One notification per tracker, so its name and level are in the title.
+    foreach ($tracker in $newlyLow) {
+        [void](Send-BatteryAlert -Title "$($tracker.Name)  Battery $($tracker.Percent)%" -Message "Low battery (alert at $threshold% or below)")
+    }
+    if ($newlyLow.Count -gt 0) {
+        $statusBox.Text = "Low battery: " + (($newlyLow | ForEach-Object { "$($_.Name) $($_.Percent)%" }) -join ", ")
+    }
+}
+
 function Start-AppProcess {
     param(
         [Parameter(Mandatory = $true)][string[]]$ExtraArgs,
@@ -95,6 +224,10 @@ function Start-AppProcess {
         "-ExecutionPolicy", "Bypass",
         "-File", $appScript
     ) + $ExtraArgs
+    if ($Visible) {
+        # The window would close at once on a failure; keep it open (details: logs\app\).
+        $argsList += "-PauseOnError"
+    }
 
     $style = if ($Visible) { "Normal" } else { "Hidden" }
     $argumentText = (($argsList | ForEach-Object {
@@ -109,7 +242,12 @@ function Start-AppProcess {
 }
 
 function Get-TrackerDevices {
-    $output = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $appScript -Action DevicesTsv 2>$null)
+    $fromApi = Get-TrackerDevicesFromApi
+    if ($null -ne $fromApi) {
+        return $fromApi
+    }
+    # Fallback for a service started before the control API had "devices": slow, it spawns the app.
+    $output =@(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $appScript -Action DevicesTsv 2>$null)
     if (-not $output -or $output.Count -lt 2) {
         return @()
     }
@@ -130,40 +268,99 @@ function Get-TrackerDevices {
     return $items
 }
 
-function Invoke-TrackerPowerOff {
-    param([string]$Ip = "all")
+function Get-ServiceApiEndpoint {
+    # The running service publishes its HTTP API address and key file in configs\server.runtime.json.
+    $runtimeFile = Join-Path $guiRootDir "configs\server.runtime.json"
+    if (-not (Test-Path -LiteralPath $runtimeFile)) {
+        throw "Service API is not available. Start Service first."
+    }
+    $runtime = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
+    if (-not $runtime.http_api_url) {
+        throw "The running service has its HTTP API turned off (http_api_port 0)."
+    }
+    $key = ""
+    if ($runtime.http_api_key_file -and (Test-Path -LiteralPath $runtime.http_api_key_file)) {
+        $key = (Get-Content -LiteralPath $runtime.http_api_key_file -Raw).Trim()
+    } elseif ($runtime.config_file -and (Test-Path -LiteralPath $runtime.config_file)) {
+        $key = [string]((Get-Content -LiteralPath $runtime.config_file -Raw | ConvertFrom-Json).http_api_key)
+    }
+    return [pscustomobject]@{ Url = [string]$runtime.http_api_url; Key = $key }
+}
 
-    $client = $null
+function Invoke-ServiceApi {
+    # Calls the keepalive service's HTTP API and returns its JSON reply. Waits are bounded
+    # so a stuck service cannot freeze the window.
+    param(
+        [ValidateSet("GET", "POST")][string]$Method = "GET",
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $endpoint = Get-ServiceApiEndpoint
+    $request = [System.Net.HttpWebRequest]::Create("$($endpoint.Url)$Path")
+    $request.Method = $Method
+    $request.Proxy = $null
+    $request.Timeout = 2000
+    $request.ReadWriteTimeout = 2000
+    $request.Headers["Authorization"] = "Bearer $($endpoint.Key)"
+    if ($Method -eq "POST") {
+        $request.ContentLength = 0
+    }
     try {
-        $client = New-Object System.Net.Sockets.TcpClient
-        $connect = $client.BeginConnect("127.0.0.1", 19005, $null, $null)
-        if (-not $connect.AsyncWaitHandle.WaitOne(1200)) {
-            throw "Control API is not available. Restart Start Service once to enable remote power control."
-        }
-        $client.EndConnect($connect)
-        $stream = $client.GetStream()
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $writer = New-Object System.IO.StreamWriter($stream, $utf8NoBom)
-        $writer.NewLine = "`n"
-        $writer.AutoFlush = $true
-        $reader = New-Object System.IO.StreamReader($stream, $utf8NoBom)
-        $target = if ([string]::IsNullOrWhiteSpace($Ip)) { "all" } else { $Ip }
-        $payload = @{ action = "power_off"; ip = $target } | ConvertTo-Json -Compress
-        $writer.WriteLine($payload)
-        $line = $reader.ReadLine()
-        if (-not $line) {
-            throw "No response from control API."
-        }
-        $response = $line | ConvertFrom-Json
-        if (-not $response.ok) {
-            throw "Power command failed: $($response.error)"
-        }
-        return "Power off sent to: $(@($response.sent) -join ', ')"
-    } finally {
-        if ($client) {
-            $client.Close()
+        $response = $request.GetResponse()
+    } catch [System.Net.WebException] {
+        $response = $_.Exception.Response
+        if (-not $response) {
+            throw "Service API is not available. Start Service first (or restart it once to enable the API)."
         }
     }
+    try {
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $reply = $reader.ReadToEnd() | ConvertFrom-Json
+    } finally {
+        $response.Close()
+    }
+    if (-not $reply.ok) {
+        throw "$Method $Path failed: $($reply.error)"
+    }
+    return $reply
+}
+
+function Invoke-ControlApi {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("power-off", "identify")][string]$Command,
+        [string]$Ip = "all"
+    )
+
+    $target = if ([string]::IsNullOrWhiteSpace($Ip)) { "all" } else { $Ip }
+    $reply = Invoke-ServiceApi -Method POST -Path "/trackers/$([uri]::EscapeDataString($target))/$Command"
+    return @($reply.sent)
+}
+
+function Get-TrackerDevicesFromApi {
+    # $null when no service with the HTTP API is running.
+    try {
+        $reply = Invoke-ServiceApi -Path "/devices"
+    } catch {
+        return $null
+    }
+    # The comma keeps an empty list from collapsing to $null, which would mean "no API".
+    return ,@($reply.devices)
+}
+
+function Invoke-TrackerPowerOff {
+    param([string]$Ip = "all")
+    try {
+        return "Power off sent to: $((Invoke-ControlApi -Command "power-off" -Ip $Ip) -join ', ')"
+    } catch {
+        if ($Ip -ne "all" -or $_.Exception.Message -notmatch 'no_connected_target$') {
+            throw
+        }
+        return "No trackers connected: nothing to power off."
+    }
+}
+
+function Invoke-TrackerIdentify {
+    param([Parameter(Mandatory = $true)][string]$Ip)
+    return "Identify (LED blink) sent to: $((Invoke-ControlApi -Command "identify" -Ip $Ip) -join ', ')"
 }
 
 function Show-DevicesWindow {
@@ -204,7 +401,7 @@ function Show-DevicesWindow {
     $grid.EnableHeadersVisualStyles = $false
     $grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(232, 237, 244)
     $grid.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(35, 42, 52)
-    foreach ($column in @("IP", "PeerPort", "TcpPort", "SteamVRUdpPort", "State", "TrackerSN", "DeviceSN", "Firmware", "LastPoseAgeMs", "PoseStatus")) {
+    foreach ($column in @("IP", "PeerPort", "TcpPort", "State", "TrackerSN", "Battery", "DeviceSN", "Firmware", "LastPoseAgeMs", "PoseStatus")) {
         [void]$grid.Columns.Add($column, $column)
     }
     $devicesForm.Controls.Add($grid)
@@ -236,6 +433,12 @@ function Show-DevicesWindow {
     $powerOneButton.Location = New-Object System.Drawing.Point(14, 106)
     $powerOneButton.Size = New-Object System.Drawing.Size(180, 34)
     $sidePanel.Controls.Add($powerOneButton)
+
+    $identifyButton = New-Object System.Windows.Forms.Button
+    $identifyButton.Text = "Identify Selected (LED)"
+    $identifyButton.Location = New-Object System.Drawing.Point(14, 232)
+    $identifyButton.Size = New-Object System.Drawing.Size(180, 34)
+    $sidePanel.Controls.Add($identifyButton)
 
     $sideNote = New-Object System.Windows.Forms.Label
     $sideNote.Text = "This sends APF once through the running keepalive service."
@@ -298,9 +501,9 @@ function Show-DevicesWindow {
                     [string]$row.IP,
                     [string]$row.PeerPort,
                     [string]$row.TcpPort,
-                    [string]$row.SteamVRUdpPort,
                     [string]$row.State,
                     [string]$row.TrackerSN,
+                    [string]$row.Battery,
                     [string]$row.DeviceSN,
                     [string]$row.Firmware,
                     [string]$row.LastPoseAgeMs,
@@ -336,6 +539,18 @@ function Show-DevicesWindow {
             $statusLabel.Text = Invoke-TrackerPowerOff -Ip $ip
             Start-Sleep -Milliseconds 200
             Refresh-DeviceGrid
+        } catch {
+            $statusLabel.Text = $_.Exception.Message
+        }
+    })
+    $identifyButton.Add_Click({
+        $ip = Get-SelectedTrackerIp
+        if (-not $ip) {
+            [System.Windows.Forms.MessageBox]::Show("Select a tracker first.", "No tracker selected", "OK", "Information") | Out-Null
+            return
+        }
+        try {
+            $statusLabel.Text = Invoke-TrackerIdentify -Ip $ip
         } catch {
             $statusLabel.Text = $_.Exception.Message
         }
@@ -382,7 +597,7 @@ $devicesButton.Size = New-Object System.Drawing.Size(84, 28)
 $form.Controls.Add($devicesButton)
 
 $ssidLabel = New-Object System.Windows.Forms.Label
-$ssidLabel.Text = "Hotspot SSID"
+$ssidLabel.Text = "WiFi SSID"
 $ssidLabel.Location = New-Object System.Drawing.Point(24, 68)
 $ssidLabel.Size = New-Object System.Drawing.Size(130, 24)
 $form.Controls.Add($ssidLabel)
@@ -394,7 +609,7 @@ $ssidBox.Size = New-Object System.Drawing.Size(300, 24)
 $form.Controls.Add($ssidBox)
 
 $passwordLabel = New-Object System.Windows.Forms.Label
-$passwordLabel.Text = "Hotspot Password"
+$passwordLabel.Text = "WiFi Password"
 $passwordLabel.Location = New-Object System.Drawing.Point(24, 106)
 $passwordLabel.Size = New-Object System.Drawing.Size(130, 24)
 $form.Controls.Add($passwordLabel)
@@ -424,15 +639,8 @@ $initButton.Location = New-Object System.Drawing.Point(350, 140)
 $initButton.Size = New-Object System.Drawing.Size(110, 28)
 $form.Controls.Add($initButton)
 
-$steamvrCheck = New-Object System.Windows.Forms.CheckBox
-$steamvrCheck.Text = "Auto-register SteamVR driver"
-$steamvrCheck.Checked = $true
-$steamvrCheck.Location = New-Object System.Drawing.Point(160, 184)
-$steamvrCheck.Size = New-Object System.Drawing.Size(210, 24)
-$form.Controls.Add($steamvrCheck)
-
 $firewallCheck = New-Object System.Windows.Forms.CheckBox
-$firewallCheck.Text = "Try to add firewall rule"
+$firewallCheck.Text = "Add firewall rule (UAC)"
 $firewallCheck.Checked = $false
 $firewallCheck.Location = New-Object System.Drawing.Point(160, 214)
 $firewallCheck.Size = New-Object System.Drawing.Size(210, 24)
@@ -445,45 +653,60 @@ $debugModeCheck.Location = New-Object System.Drawing.Point(370, 214)
 $debugModeCheck.Size = New-Object System.Drawing.Size(120, 24)
 $form.Controls.Add($debugModeCheck)
 
-$trackerLabel = New-Object System.Windows.Forms.Label
-$trackerLabel.Text = "Reserved UTK slots"
-$trackerLabel.Location = New-Object System.Drawing.Point(24, 248)
-$trackerLabel.Size = New-Object System.Drawing.Size(130, 24)
-$form.Controls.Add($trackerLabel)
+$guiSettings = Read-GuiSettings
 
-$trackerCountBox = New-Object System.Windows.Forms.NumericUpDown
-$trackerCountBox.Minimum = 1
-$trackerCountBox.Maximum = 16
-$trackerCountBox.Value = 10
-$trackerCountBox.Location = New-Object System.Drawing.Point(160, 246)
-$trackerCountBox.Size = New-Object System.Drawing.Size(80, 24)
-$form.Controls.Add($trackerCountBox)
+$batteryAlertCheck = New-Object System.Windows.Forms.CheckBox
+$batteryAlertCheck.Text = "Low battery alert at or below"
+$batteryAlertCheck.Checked = [bool]$guiSettings.battery_alert_enabled
+$batteryAlertCheck.Location = New-Object System.Drawing.Point(24, 380)
+$batteryAlertCheck.Size = New-Object System.Drawing.Size(200, 24)
+$form.Controls.Add($batteryAlertCheck)
 
-$bindingModeBox = New-Object System.Windows.Forms.ComboBox
-$bindingModeBox.DropDownStyle = "DropDownList"
-$bindingModeBox.Location = New-Object System.Drawing.Point(260, 246)
-$bindingModeBox.Size = New-Object System.Drawing.Size(396, 24)
-[void]$bindingModeBox.Items.Add("Fixed binding (tracker serial)")
-[void]$bindingModeBox.Items.Add("Legacy binding (arrival order)")
-$bindingModeBox.SelectedIndex = 0
-$bindingStatePath = Join-Path (Split-Path -Parent $PSScriptRoot) "backups\utk_wifi_only_app\keepalive_process.json"
-if (Test-Path -LiteralPath $bindingStatePath) {
-    try {
-        $bindingState = Get-Content -LiteralPath $bindingStatePath -Raw | ConvertFrom-Json
-        if ($bindingState.binding_mode -eq "Legacy") { $bindingModeBox.SelectedIndex = 1 }
-    } catch { }
-}
-$form.Controls.Add($bindingModeBox)
-$bindingModeBox.Add_SelectedIndexChanged({
-    $statusBox.Text = "Binding mode applies on next service start. Click Stop, then Start Service. Saved fixed bindings are retained in Legacy mode."
-})
+$batteryThresholdBox = New-Object System.Windows.Forms.NumericUpDown
+$batteryThresholdBox.Minimum = 1
+$batteryThresholdBox.Maximum = 100
+$batteryThresholdBox.Value = [Math]::Min(100, [Math]::Max(1, [int]$guiSettings.battery_alert_threshold))
+$batteryThresholdBox.Location = New-Object System.Drawing.Point(226, 380)
+$batteryThresholdBox.Size = New-Object System.Drawing.Size(52, 24)
+$form.Controls.Add($batteryThresholdBox)
+
+$batteryPercentLabel = New-Object System.Windows.Forms.Label
+$batteryPercentLabel.Text = "%"
+$batteryPercentLabel.Location = New-Object System.Drawing.Point(280, 383)
+$batteryPercentLabel.Size = New-Object System.Drawing.Size(20, 20)
+$form.Controls.Add($batteryPercentLabel)
+
+$batteryDesktopCheck = New-Object System.Windows.Forms.CheckBox
+$batteryDesktopCheck.Text = "Desktop"
+$batteryDesktopCheck.Checked = [bool]$guiSettings.battery_alert_desktop
+$batteryDesktopCheck.Location = New-Object System.Drawing.Point(310, 380)
+$batteryDesktopCheck.Size = New-Object System.Drawing.Size(80, 24)
+$form.Controls.Add($batteryDesktopCheck)
+
+$batteryXsoCheck = New-Object System.Windows.Forms.CheckBox
+$batteryXsoCheck.Text = "XSOverlay"
+$batteryXsoCheck.Checked = [bool]$guiSettings.battery_alert_xsoverlay
+$batteryXsoCheck.Location = New-Object System.Drawing.Point(392, 380)
+$batteryXsoCheck.Size = New-Object System.Drawing.Size(96, 24)
+$form.Controls.Add($batteryXsoCheck)
+
+$batteryTestButton = New-Object System.Windows.Forms.Button
+$batteryTestButton.Text = "Test"
+$batteryTestButton.Location = New-Object System.Drawing.Point(490, 378)
+$batteryTestButton.Size = New-Object System.Drawing.Size(70, 26)
+$form.Controls.Add($batteryTestButton)
+
+
+$batteryNotifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$batteryNotifyIcon.Icon = [System.Drawing.SystemIcons]::Warning
+$batteryNotifyIcon.Text = "UTK WiFi tracker"
 
 $statusBox = New-Object System.Windows.Forms.TextBox
 $statusBox.Multiline = $true
 $statusBox.ReadOnly = $true
 $statusBox.ScrollBars = "Vertical"
-$statusBox.Location = New-Object System.Drawing.Point(24, 290)
-$statusBox.Size = New-Object System.Drawing.Size(632, 82)
+$statusBox.Location = New-Object System.Drawing.Point(24, 250)
+$statusBox.Size = New-Object System.Drawing.Size(632, 122)
 $statusBox.Text = "Normal mode starts compact UDP with ACK-on-connect and paced 50 Hz binary UTKP. Periodic ATM21 refresh is disabled because it can trigger lost-tracking flashes."
 $form.Controls.Add($statusBox)
 
@@ -523,13 +746,47 @@ $closeButton.Location = New-Object System.Drawing.Point(588, 412)
 $closeButton.Size = New-Object System.Drawing.Size(90, 30)
 $form.Controls.Add($closeButton)
 
-try {
-    $initialInfo = Get-PreferredIPv4Info
-    $serverIpBox.Text = $initialInfo.IPAddress
-    $statusBox.Text = "Detected local PC IP $($initialInfo.IPAddress) on $($initialInfo.InterfaceAlias). Click Initialize to lock it as static before flashing WiFi."
-} catch {
-    $statusBox.Text = "Could not auto-detect local PC IP. Enter it manually or click Initialize after connecting the PC to the router."
-}
+# Detecting the IP queries the network stack (CIM) and takes a moment, so it runs in a
+# background runspace after the window is up; a timer picks up the result on the UI thread.
+$detectingIpText = "Detecting local PC IP..."
+$statusBox.Text = $detectingIpText
+$ipDetectPs = [PowerShell]::Create()
+[void]$ipDetectPs.AddScript(@"
+`$ErrorActionPreference = "Stop"
+function Convert-PrefixLengthToMask {${function:Convert-PrefixLengthToMask}}
+function Get-PreferredIPv4Info {${function:Get-PreferredIPv4Info}}
+Get-PreferredIPv4Info
+"@)
+$ipDetectResult = $null
+$ipDetectTimer = New-Object System.Windows.Forms.Timer
+$ipDetectTimer.Interval = 100
+$ipDetectTimer.Add_Tick({
+    if (-not $ipDetectResult.IsCompleted) {
+        return
+    }
+    $ipDetectTimer.Stop()
+    $initialInfo = $null
+    try {
+        $initialInfo = @($ipDetectPs.EndInvoke($ipDetectResult)) | Select-Object -First 1
+    } catch {
+    }
+    $ipDetectPs.Dispose()
+    # Leave anything the user already typed or a newer status message alone.
+    if ($initialInfo -and $initialInfo.IPAddress) {
+        if ([string]::IsNullOrWhiteSpace($serverIpBox.Text)) {
+            $serverIpBox.Text = $initialInfo.IPAddress
+        }
+        if ($statusBox.Text -eq $detectingIpText) {
+            $statusBox.Text = "Detected local PC IP $($initialInfo.IPAddress) on $($initialInfo.InterfaceAlias). Click Initialize to lock it as static before flashing WiFi."
+        }
+    } elseif ($statusBox.Text -eq $detectingIpText) {
+        $statusBox.Text = "Could not auto-detect local PC IP. Enter it manually or click Initialize after connecting the PC to the router."
+    }
+})
+$form.Add_Shown({
+    $script:ipDetectResult = $ipDetectPs.BeginInvoke()
+    $ipDetectTimer.Start()
+})
 
 $initButton.Add_Click({
     try {
@@ -544,51 +801,36 @@ $initButton.Add_Click({
 })
 
 $serviceButton.Add_Click({
-    $argsList = @(
-        "-Action", "StartKeepalive",
-        "-TrackerCount", ([string][int]$trackerCountBox.Value),
-        "-BindingMode", $(if ($bindingModeBox.SelectedIndex -eq 0) { "Fixed" } else { "Legacy" }),
-        "-StopViveTrackerServer",
-        "-UdpPosePort", "9005",
-        "-AckOnConnect:`$true",
-        "-ForwardBurstMode", "paced",
-        "-PacedTargetHz", "50",
-        "-PacedMaxDelayMs", "45",
-        "-PoseForwardFormat", "binary",
-        "-PoseForwardIncludeZero:`$true",
-        "-ControlRefreshPayloads", "ATM21",
-        "-ControlRefreshSeconds", "0",
-        "-ControlRefreshStartDelaySeconds", "0",
-        "-LatencyStatsSeconds", "1"
-    )
-    if (-not $steamvrCheck.Checked) {
-        $argsList += "-AutoRegisterSteamVR:`$false"
-    }
+    # Service settings come from configs\server.json (server defaults for anything not in it).
     if ($firewallCheck.Checked) {
-        $argsList += "-EnsureFirewallRule"
+        # Needs Administrator: its own elevated window (UAC).
+        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList (@(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$appScript`"", "-Action", "Firewall", "-PauseOnError"
+        ) -join " ") | Out-Null
     }
+    # start.cmd: build the driver if needed, start the service (it registers the driver), status.
+    $argsList = @("-PauseOnError")
     if ($debugModeCheck.Checked) {
-        $argsList += @(
-            "-Realtime:`$false",
-            "-ForwardBurstMode", "all",
-            "-PoseForwardFormat", "json",
-            "-MinimalPoseJson:`$false",
-            "-FullPayloadHex",
-            "-PreviewBytes", "4096"
-        )
+        $argsList += "-DebugLog"
     }
-
-    Start-AppProcess -ExtraArgs $argsList -Visible
+    $startCmd = Join-Path $PSScriptRoot "start.cmd"
+    # The window closes by itself on success; -PauseOnError keeps it open on a failure.
+    $env:UTK_NO_PAUSE = "1"
+    try {
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"`"$startCmd`" $($argsList -join ' ')`"" | Out-Null
+    } finally {
+        Remove-Item Env:UTK_NO_PAUSE -ErrorAction SilentlyContinue
+    }
     if ($debugModeCheck.Checked) {
         $statusBox.Text = "Debug service start requested. This is heavier and intended for captures."
     } else {
-        $statusBox.Text = "Normal service start requested without periodic ATM21 refresh. Keep this running first, then let the tracker connect to WiFi."
+        $statusBox.Text = "Service start requested. Keep this running first, then let the tracker connect to WiFi."
     }
 })
 
 $flashButton.Add_Click({
-    if ([string]::IsNullOrWhiteSpace($ssidBox.Text) -or [string]::IsNullOrWhiteSpace($passwordBox.Text)) {
-        [System.Windows.Forms.MessageBox]::Show("Please enter hotspot SSID and password.", "Missing info", "OK", "Warning") | Out-Null
+    if ([string]::IsNullOrWhiteSpace($ssidBox.Text)) {
+        [System.Windows.Forms.MessageBox]::Show("Please enter the WiFi SSID. (Leave the password empty to keep the one saved on the tracker.)", "Missing info", "OK", "Warning") | Out-Null
         return
     }
     if ([string]::IsNullOrWhiteSpace($serverIpBox.Text)) {
@@ -599,11 +841,14 @@ $flashButton.Add_Click({
     $argsList = @(
         "-Action", "ApplyWifi",
         "-Ssid", $ssidBox.Text,
-        "-Password", $passwordBox.Text,
         "-ServerIp", $serverIpBox.Text,
         "-Proto", "udp",
         "-Frequency", "0"
     )
+    # Empty: keep the password saved on the tracker (same SSID only).
+    if ($passwordBox.Text) {
+        $argsList += @("-Password", $passwordBox.Text)
+    }
 
     Start-AppProcess -ExtraArgs $argsList -Visible
     $statusBox.Text = "WiFi-only flash requested with ServerIp=$($serverIpBox.Text), UDP props, and full-scan frequency. Use this only when needed."
@@ -623,12 +868,55 @@ $devicesButton.Add_Click({
 })
 
 $stopButton.Add_Click({
-    Start-AppProcess -ExtraArgs @("-Action", "Stop") -Visible
+    Start-AppProcess -ExtraArgs @("-Action", "StopService") -Visible
     $statusBox.Text = "Stop command sent."
 })
 
 $closeButton.Add_Click({
     $form.Close()
+})
+
+function Update-BatteryAlertControls {
+    $enabled = $batteryAlertCheck.Checked
+    $batteryThresholdBox.Enabled = $enabled
+    $batteryDesktopCheck.Enabled = $enabled
+    $batteryXsoCheck.Enabled = $enabled
+}
+
+$batteryAlertCheck.Add_CheckedChanged({
+    Update-BatteryAlertControls
+    Save-GuiSettings
+    if ($batteryAlertCheck.Checked) {
+        Invoke-BatteryAlertCheck
+    }
+})
+$batteryThresholdBox.Add_ValueChanged({ Save-GuiSettings })
+$batteryDesktopCheck.Add_CheckedChanged({ Save-GuiSettings })
+$batteryXsoCheck.Add_CheckedChanged({ Save-GuiSettings })
+$batteryTestButton.Add_Click({
+    $sent = @(Send-BatteryAlert -Title "TEST-TRACKER  Battery $([int]$batteryThresholdBox.Value)%" -Message "Test: low battery alerts look like this.")
+    if ($sent.Count -eq 0) {
+        $statusBox.Text = "Select Desktop and/or XSOverlay to test the battery alert."
+    } else {
+        $statusBox.Text = "Battery alert test sent to " + ($sent -join " and ") + "."
+    }
+})
+Update-BatteryAlertControls
+
+$batteryTimer = New-Object System.Windows.Forms.Timer
+$batteryTimer.Interval = 30000
+$batteryTimer.Add_Tick({
+    try {
+        Invoke-BatteryAlertCheck
+    } catch {
+        $statusBox.Text = "Battery check failed: $($_.Exception.Message)"
+    }
+})
+$batteryTimer.Start()
+
+$form.Add_FormClosed({
+    $batteryTimer.Stop()
+    $batteryNotifyIcon.Dispose()
 })
 
 [void]$form.ShowDialog()

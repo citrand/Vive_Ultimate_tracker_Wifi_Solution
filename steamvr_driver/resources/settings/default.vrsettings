@@ -1,10 +1,12 @@
 {
     "driver_utk_wifi_tracker":  {
                                     "enable":  true,
+                                    "debug_log":  false,
                                     "udp_bind_host":  "127.0.0.1",
                                     "udp_port":  5557,
-                                    "tracker_count":  10,
+                                    "control_api_port":  19005,
                                     "stale_timeout_seconds":  2,
+                                    "disconnect_timeout_seconds":  5.0,
                                     "prediction_enabled":  false,
                                     "smoothing_enabled":  true,
                                     "status_hysteresis_enabled":  true,
