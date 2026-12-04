@@ -216,6 +216,24 @@ commit when they do not match:
 powershell -File steamvr_driver\build_driver.ps1 -UpdatePrebuilt
 ```
 
+To run a driver built somewhere else (with `build_driver.ps1 -BuildDir <folder>`,
+Visual Studio or CMake), point the service at it in `configs\server.json`
+instead of registering it with `vrpathreg` yourself. Use an absolute path to
+the package folder, the one that holds `driver.vrdrivermanifest`:
+
+```json
+{ "steamvr_driver_package": "D:\\work\\utk_build\\utk_wifi_tracker" }
+```
+
+On its next start the service writes its settings into that folder, registers
+it, and unregisters `steamvr_driver\build\utk_wifi_tracker` and any other
+copy, all in one go, since SteamVR loads only one driver of a name. If SteamVR
+is running, it picks up the change when it restarts. (The service checks the
+registrations only when it starts, so a copy you register with `vrpathreg`
+while it runs stays until the service starts again.) `BuildDriver` still
+installs only to `steamvr_driver\build`; rebuild your own folder yourself,
+with SteamVR closed. Remove the setting to go back to the default.
+
 ## Current Runtime Chain
 
 Default chain:
